@@ -6,6 +6,7 @@ import 'package:geolocator/geolocator.dart';
 import 'vehicle_screen.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../services/location_service.dart';
+import '../services/route_scoring.dart';
 
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
@@ -31,6 +32,10 @@ class _HomeScreenState extends State<HomeScreen> {
   double? routeDuration;
   double? fuelConsumption;
   double? fuelPrice;
+
+  RouteStats? routeStats;
+  RouteScoring get scoring =>
+      RouteScoring(fuelConsumption: fuelConsumption, fuelPrice: fuelPrice);
 
   @override
   void initState() {
@@ -142,199 +147,29 @@ class _HomeScreenState extends State<HomeScreen> {
     });
   }
 
-  Map<String, dynamic> calculateRouteStats(
-    Map<String, dynamic> route,
-  ) {
-    final distanceKm =
-        (route['distance'] as num).toDouble() / 1000;
-
-    final durationMinutes =
-        (route['duration'] as num).toDouble() / 60;
-
-    double? fuel;
-    double? cost;
-
-    if (fuelConsumption != null && fuelPrice != null) {
-      fuel = distanceKm * fuelConsumption! / 100;
-      cost = fuel * fuelPrice!;
-    }
-
-    return {
-      'distanceKm': distanceKm,
-      'durationMinutes': durationMinutes,
-      'fuel': fuel,
-      'cost': cost,
-    };
-  }
 
 
-  double calculateBalancedScore(
-    Map<String, dynamic> route,
-    List<Map<String, dynamic>> routes,
-  ) {
-    final stats = calculateRouteStats(route);
-
-    final distance = stats['distanceKm'] as double;
-    final duration = stats['durationMinutes'] as double;
-    final fuel = (stats['fuel'] as double?) ?? distance;
-
-    final distances = routes.map(
-      (r) => calculateRouteStats(r)['distanceKm'] as double,
-    );
-
-    final durations = routes.map(
-      (r) => calculateRouteStats(r)['durationMinutes'] as double,
-    );
-
-    final fuels = routes.map(
-      (r) => (calculateRouteStats(r)['fuel'] as double?) ?? 
-          (calculateRouteStats(r)['distanceKm'] as double),
-    );
-
-    final minDistance = distances.reduce(
-      (a, b) => a < b ? a : b,
-    );
-
-    final maxDistance = distances.reduce(
-      (a, b) => a > b ? a : b,
-    );
-
-    final minDuration = durations.reduce(
-      (a, b) => a < b ? a : b,
-    );
-
-    final maxDuration = durations.reduce(
-      (a, b) => a > b ? a : b,
-    );
-
-    final minFuel = fuels.reduce(
-      (a, b) => a < b ? a : b,
-    );
-
-    final maxFuel = fuels.reduce(
-      (a, b) => a > b ? a : b,
-    );
-
-    final distanceScore =
-        maxDistance == minDistance
-            ? 0.0
-            : (distance - minDistance) /
-                (maxDistance - minDistance);
-
-    final durationScore =
-        maxDuration == minDuration
-            ? 0.0
-            : (duration - minDuration) /
-                (maxDuration - minDuration);
-
-    final fuelScore =
-        maxFuel == minFuel
-            ? 0.0
-            : (fuel - minFuel) /
-                (maxFuel - minFuel);
-
-    return
-        distanceScore * 0.30 +
-        durationScore * 0.40 +
-        fuelScore * 0.30;
-  }
-
-
-  Map<String, dynamic> chooseBestRoute(
-    List<Map<String, dynamic>> routes,
-  ) {
-    if (routes.isEmpty) {
-      throw Exception('No routes available.');
-    }
-
-    if (routeMode == 'Fastest') {
-      return routes.reduce(
-        (a, b) =>
-            (a['duration'] as num) < (b['duration'] as num)
-                ? a
-                : b,
-      );
-    }
-
-    if (routeMode == 'Cheapest') {
-      if (fuelConsumption == null || fuelPrice == null) {
-        return routes.reduce(
-          (a, b) =>
-              (a['distance'] as num) < (b['distance'] as num)
-                  ? a
-                  : b,
-        );
-      }
-
-      return routes.reduce((a, b) {
-        final fuelA =
-            ((a['distance'] as num).toDouble() / 1000) *
-                fuelConsumption! /
-                100;
-
-        final fuelB =
-            ((b['distance'] as num).toDouble() / 1000) *
-                fuelConsumption! /
-                100;
-
-        return fuelA < fuelB ? a : b;
-      });
-    }
-
-  // Balanced:
-  // Give equal importance to time and distance.
-  final maxDistance = routes
-      .map((r) => (r['distance'] as num).toDouble())
-      .reduce((a, b) => a > b ? a : b);
-
-  final maxDuration = routes
-      .map((r) => (r['duration'] as num).toDouble())
-      .reduce((a, b) => a > b ? a : b);
-
-  return routes.reduce((a, b) {
-    final scoreA =
-        ((a['distance'] as num).toDouble() / maxDistance) +
-        ((a['duration'] as num).toDouble() / maxDuration);
-
-    final scoreB =
-        ((b['distance'] as num).toDouble() / maxDistance) +
-        ((b['duration'] as num).toDouble() / maxDuration);
-
-    return scoreA < scoreB ? a : b;
-  });
-}
 
 void applyRouteMode() {
   if (availableRoutes.isEmpty) {
     return;
   }
 
-  final bestRoute = chooseBestRoute(availableRoutes);
+  final bestRoute = scoring.chooseBest(availableRoutes, routeMode);
 
   setState(() {
-    routePoints =
-        List<LatLng>.from(bestRoute['points']);
-
-    routeDistance =
-        (bestRoute['distance'] as num).toDouble();
-
-    routeDuration =
-        (bestRoute['duration'] as num).toDouble();
+    routePoints = List<LatLng>.from(bestRoute['points']);
+    routeDistance = (bestRoute['distance'] as num).toDouble();
+    routeDuration = (bestRoute['duration'] as num).toDouble();
+    routeStats = scoring.statsFor(bestRoute);
   });
 }
 
 
-
-
   @override
   Widget build(BuildContext context) {
-    double? estimatedFuel;
-    double? estimatedFuelCost;
-
-    if (routeDistance != null && fuelConsumption != null && fuelPrice != null) {
-      estimatedFuel = (routeDistance! / 1000) * fuelConsumption! / 100;
-      estimatedFuelCost = estimatedFuel * fuelPrice!;
-    }
+    final double? estimatedFuel = routeStats?.fuelLiters;
+    final double? estimatedFuelCost = routeStats?.cost;
 
     return Scaffold(
       appBar: AppBar(
@@ -342,16 +177,25 @@ void applyRouteMode() {
 
         actions: [
           IconButton(
-            onPressed: () {
-              Navigator.push(
-                context,
-                MaterialPageRoute(
-                  builder: (context) => const VehicleScreen(),
-                ),
-              );
-            },
+            onPressed: () async {
+            await Navigator.push(
+              context,
+              MaterialPageRoute(builder: (context) => const VehicleScreen()),
+            );
+            loadVehicle();
+          },
             icon: const Icon(Icons.directions_car),
             tooltip: 'My Vehicle',
+          ),
+
+          IconButton(
+            onPressed: () async {
+              await Supabase.instance.client.auth.signOut();
+              if (!mounted) return;
+              Navigator.pushReplacementNamed(context, '/login');
+            },
+            icon: const Icon(Icons.logout),
+            tooltip: 'Log out',
           ),
         ],
       ),
@@ -467,52 +311,11 @@ void applyRouteMode() {
                                           SizedBox(
                                             width: double.infinity,
                                             child: ElevatedButton.icon(
-                                              onPressed: () async {
-                                                setState(() {
-                                                  selectedDestination = location;
-                                                });
-
+                                              onPressed: () {
                                                 Navigator.pop(context);
-
-                                                if (userLocation == null) {
-                                                  print('User location is not available.');
-                                                  return;
-                                                }
-
-                                                final destination = LatLng(
-                                                  (location['latitude'] as num).toDouble(),
-                                                  (location['longitude'] as num).toDouble(),
-                                                );
-
-                                                try {
-                                                  final routes = await routingService.getRoutes(
-                                                    start: userLocation!,
-                                                    destination: destination,
-                                                  );
-
-                                                  setState(() {
-                                                    availableRoutes = routes;
-                                                  });
-
-                                                  applyRouteMode();
-
-                                                  print('ROUTES SUCCESS!');
-                                                  print('Number of routes: ${routes.length}');
-
-                                                  for (int i = 0; i < routes.length; i++) {
-                                                    final stats = calculateRouteStats(routes[i]);
-                                                    print(
-                                                      'Route ${i + 1}: '
-                                                      '${stats['distanceKm'].toStringAsFixed(1)} km, '
-                                                      '${stats['durationMinutes'].round()} min, '
-                                                      '${stats['fuel']?.toStringAsFixed(2) ?? 'N/A'} L, '
-                                                      '\$${stats['cost']?.toStringAsFixed(2) ?? 'N/A'}',
-                                                    );
-                                                  }
-                                                } catch (error) {
-                                                  print('ROUTES ERROR: $error');
-                                                }
+                                                navigateTo(location);
                                               },
+
                                               icon: const Icon(Icons.navigation),
                                               label: const Text('Navigate Here'),
                                             ),
@@ -691,12 +494,14 @@ void applyRouteMode() {
 
                             IconButton(
                               onPressed: () {
-                                setState(() {
-                                  selectedDestination = null;
-                                  routePoints = [];
-                                  routeDistance = null;
-                                  routeDuration = null;
-                                });
+                                  setState(() {
+                                    selectedDestination = location;
+                                    availableRoutes = [];
+                                    routePoints = [];
+                                    routeDistance = null;
+                                    routeDuration = null;
+                                    routeStats = null;
+                                  });
                               },
                               icon: const Icon(Icons.close),
                             ),
