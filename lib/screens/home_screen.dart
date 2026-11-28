@@ -7,6 +7,7 @@ import 'vehicle_screen.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../services/location_service.dart';
 import '../services/route_scoring.dart';
+import '../services/query_parser.dart';
 
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
@@ -185,11 +186,18 @@ void applyRouteMode() {
     routeDuration = (bestRoute['duration'] as num).toDouble();
     routeStats = scoring.statsFor(bestRoute);
   });
+
+  debugPrint(
+    'ROUTE points=${routePoints.length} '
+    'first=${routePoints.isEmpty ? '-' : routePoints.first} '
+    'last=${routePoints.isEmpty ? '-' : routePoints.last} '
+    'start=$userLocation',
+  );  
 }
 
 
   @override
-    Future<void> navigateTo(Map<String, dynamic> location) async {
+  Future<void> navigateTo(Map<String, dynamic> location) async {
     final messenger = ScaffoldMessenger.of(context);
 
     setState(() {
@@ -232,15 +240,126 @@ void applyRouteMode() {
       applyRouteMode();
     } catch (error) {
       messenger.showSnackBar(
-        const SnackBar(
-          content: Text(
-            'Could not get a route. Check your connection and try again.',
-          ),
-        ),
+        SnackBar(content: Text('Route error: $error')),
       );
     }
   }
 
+  Future<void> handleSearch(String text) async {
+    final messenger = ScaffoldMessenger.of(context);
+
+    if (text.trim().isEmpty) {
+      return;
+    }
+
+    if (locations.isEmpty) {
+      messenger.showSnackBar(
+        const SnackBar(
+          content: Text('Places are still loading. Try again in a moment.'),
+        ),
+      );
+      return;
+    }
+
+    FocusScope.of(context).unfocus();
+
+    messenger.showSnackBar(
+      const SnackBar(
+        content: Text('Asking the assistant...'),
+        duration: Duration(seconds: 10),
+      ),
+    );
+
+    Map<String, dynamic>? location;
+    String? mode;
+    String? reply;
+
+    // 1) Ask the AI (Supabase Edge Function -> Gemini).
+    try {
+      final names =
+          locations.map((l) => l['name']).whereType<String>().toList();
+
+      final response = await Supabase.instance.client.functions.invoke(
+        'route-assistant',
+        body: {'text': text, 'places': names},
+      );
+
+      final data = response.data;
+
+      if (data is Map) {
+        final destination = data['destination'];
+        if (destination is String) {
+          for (final l in locations) {
+            if (l['name'] == destination) {
+              location = l;
+              break;
+            }
+          }
+        }
+
+        final aiMode = data['mode'];
+        const validModes = ['Fastest', 'Cheapest', 'Balanced'];
+        if (aiMode is String && validModes.contains(aiMode)) {
+          mode = aiMode;
+        }
+
+        final aiReply = data['reply'];
+        if (aiReply is String && aiReply.isNotEmpty) {
+          reply = aiReply;
+        }
+      }
+    } catch (_) {
+      // AI unavailable (offline, free limit reached...): use the rules below.
+    }
+
+    // 2) Fallback: the rule-based parser from Step A.
+    if (location == null) {
+      final result = QueryParser.parse(text, locations);
+      location = result.location;
+      mode ??= result.mode;
+      reply = null;
+    }
+
+    if (!mounted) return;
+
+    messenger.hideCurrentSnackBar();
+
+    final target = location;
+
+    if (target == null) {
+      messenger.showSnackBar(
+        const SnackBar(
+          content: Text(
+            "I couldn't find that place. Try its name, for example: cheapest way to the Citadel.",
+          ),
+        ),
+      );
+      return;
+    }
+
+    final chosenMode = mode;
+    if (chosenMode != null) {
+      setState(() {
+        routeMode = chosenMode;
+      });
+    }
+
+    navigateTo(target);
+
+    if (reply != null) {
+      messenger.showSnackBar(SnackBar(content: Text(reply)));
+    }
+  }
+
+  void handleMapLongPress(TapPosition tapPosition, LatLng point) {
+    setState(() {
+      userLocation = point;
+    });
+
+    if (selectedDestination != null) {
+      navigateTo(selectedDestination!);
+    }
+  }  
 
   Widget build(BuildContext context) {
     final double? estimatedFuel = routeStats?.fuelLiters;
@@ -288,17 +407,13 @@ void applyRouteMode() {
                     initialCenter: const LatLng(34.4367, 35.8497),
                     initialZoom: 11,
 
+                    crs: const Epsg3857NoRepeat(),
+
                     minZoom: 10,
                     maxZoom: 18,
 
-                    onLongPress: (tapPosition, point) {
-                      setState(() {
-                        userLocation = point;
-                      });
-                      if (selectedDestination != null) {
-                        navigateTo(selectedDestination!);
-                      }
-                    },                    
+                    onLongPress: handleMapLongPress,                    
+
 
                     cameraConstraint: CameraConstraint.contain(
                       bounds: LatLngBounds(
@@ -422,6 +537,7 @@ void applyRouteMode() {
                     ),
 
                     // User's current location
+                                        // User's start point
                     if (userLocation != null)
                       MarkerLayer(
                         markers: [
@@ -429,10 +545,11 @@ void applyRouteMode() {
                             point: userLocation!,
                             width: 50,
                             height: 50,
+                            alignment: Alignment.topCenter,
                             child: const Icon(
-                              Icons.my_location,
-                              size: 35,
-                              color: Colors.blue,
+                              Icons.location_on,
+                              size: 45,
+                              color: Colors.green,
                             ),
                           ),
                         ],
@@ -594,6 +711,26 @@ void applyRouteMode() {
                       ),
                     ),
                   ),
+
+                Positioned(
+                  top: 12,
+                  left: 12,
+                  right: 12,
+                  child: Card(
+                    elevation: 4,
+                    child: TextField(
+                      textInputAction: TextInputAction.search,
+                      onSubmitted: handleSearch,
+                      decoration: const InputDecoration(
+                        hintText: 'Where to? e.g. cheapest way to the Citadel',
+                        prefixIcon: Icon(Icons.search),
+                        border: InputBorder.none,
+                        contentPadding: EdgeInsets.symmetric(vertical: 14),
+                      ),
+                    ),
+                  ),
+                ),                
+
                 // Locate Me button
                 Positioned(
                   right: 20,
@@ -616,4 +753,13 @@ void applyRouteMode() {
             ),
     );
   }
+}
+
+/// Map projection that doesn't repeat the world sideways.
+/// The app only shows northern Lebanon, so repeating is not needed.
+class Epsg3857NoRepeat extends Epsg3857 {
+  const Epsg3857NoRepeat();
+
+  @override
+  bool get replicatesWorldLongitude => false;
 }
