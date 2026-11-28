@@ -20,9 +20,21 @@ class _HomeScreenState extends State<HomeScreen> {
   final MapController mapController = MapController();
   final RoutingService routingService = RoutingService();
 
+    // Start point (Tripoli) used when GPS is outside the service area.
+    // Had to make a starting point since I'm developing from Africa
+  static const LatLng defaultStart = LatLng(34.4367, 35.8497);
+
+  bool isInServiceArea(LatLng p) =>
+      p.latitude >= 34.15 &&
+      p.latitude <= 34.55 &&
+      p.longitude >= 35.55 &&
+      p.longitude <= 36.15;
+
+
   List<Map<String, dynamic>> locations = [];
   bool isLoading = true;
-  LatLng? userLocation;
+  //LatLng? userLocation;
+  LatLng? userLocation = defaultStart;
   Map<String, dynamic>? selectedDestination;
   List<LatLng> routePoints = [];
   List<Map<String, dynamic>> availableRoutes = [];
@@ -139,12 +151,22 @@ class _HomeScreenState extends State<HomeScreen> {
 
     if (!mounted) return;
 
-    setState(() {
-      userLocation = LatLng(
-        position.latitude,
-        position.longitude,
+    final gps = LatLng(position.latitude, position.longitude);
+
+    if (isInServiceArea(gps)) {
+      setState(() {
+        userLocation = gps;
+      });
+    } else {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Outside the service area. Using Tripoli as your start point. '
+            'Long-press the map to move it.',
+          ),
+        ),
       );
-    });
+    }
   }
 
 
@@ -167,6 +189,59 @@ void applyRouteMode() {
 
 
   @override
+    Future<void> navigateTo(Map<String, dynamic> location) async {
+    final messenger = ScaffoldMessenger.of(context);
+
+    setState(() {
+      selectedDestination = location;
+      availableRoutes = [];
+      routePoints = [];
+      routeDistance = null;
+      routeDuration = null;
+      routeStats = null;
+    });
+
+    if (userLocation == null) {
+      messenger.showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Still finding your location. Make sure GPS is on and try again.',
+          ),
+        ),
+      );
+      return;
+    }
+
+    final destination = LatLng(
+      (location['latitude'] as num).toDouble(),
+      (location['longitude'] as num).toDouble(),
+    );
+
+    try {
+      final routes = await routingService.getRoutes(
+        start: userLocation!,
+        destination: destination,
+      );
+
+      if (!mounted) return;
+
+      setState(() {
+        availableRoutes = routes;
+      });
+
+      applyRouteMode();
+    } catch (error) {
+      messenger.showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Could not get a route. Check your connection and try again.',
+          ),
+        ),
+      );
+    }
+  }
+
+
   Widget build(BuildContext context) {
     final double? estimatedFuel = routeStats?.fuelLiters;
     final double? estimatedFuelCost = routeStats?.cost;
@@ -215,6 +290,15 @@ void applyRouteMode() {
 
                     minZoom: 10,
                     maxZoom: 18,
+
+                    onLongPress: (tapPosition, point) {
+                      setState(() {
+                        userLocation = point;
+                      });
+                      if (selectedDestination != null) {
+                        navigateTo(selectedDestination!);
+                      }
+                    },                    
 
                     cameraConstraint: CameraConstraint.contain(
                       bounds: LatLngBounds(
@@ -494,14 +578,14 @@ void applyRouteMode() {
 
                             IconButton(
                               onPressed: () {
-                                  setState(() {
-                                    selectedDestination = location;
-                                    availableRoutes = [];
-                                    routePoints = [];
-                                    routeDistance = null;
-                                    routeDuration = null;
-                                    routeStats = null;
-                                  });
+                                setState(() {
+                                  selectedDestination = null;
+                                  availableRoutes = [];
+                                  routePoints = [];
+                                  routeDistance = null;
+                                  routeDuration = null;
+                                  routeStats = null;
+                                });
                               },
                               icon: const Icon(Icons.close),
                             ),
