@@ -45,5 +45,4 @@ app.*.map.json
 /android/app/release
 
 
-places/
-places_BACKUP_OptiRoutes/
+places/places_BACKUP_OptiRoutes/
