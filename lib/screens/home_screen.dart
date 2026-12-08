@@ -5,12 +5,14 @@ import 'package:latlong2/latlong.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../services/location_service.dart';
-import '../services/query_parser.dart';
 import '../services/route_scoring.dart';
 import '../services/routing_service.dart';
+import '../services/search_service.dart';
 import '../widgets/add_place_dialog.dart';
 import '../widgets/category_bar.dart';
+import '../widgets/map_tiles.dart';
 import '../widgets/start_chooser.dart';
+import '../widgets/theme_toggle_button.dart';
 import '../widgets/trip_panel.dart';
 import 'vehicle_screen.dart';
 
@@ -105,7 +107,8 @@ class _HomeScreenState extends State<HomeScreen> {
 
     for (final l in locations) {
       final c = (l['category'] ?? '').toString().trim();
-      if (c.isNotEmpty) {
+      // Towns are searchable, but they don't get a chip on the map.
+      if (c.isNotEmpty && c != 'Town') {
         counts[c] = (counts[c] ?? 0) + 1;
       }
     }
@@ -430,8 +433,11 @@ class _HomeScreenState extends State<HomeScreen> {
         return;
 
       case StartChoiceType.typed:
-        final found =
-            QueryParser.parse(choice.text ?? '', locations).location;
+        final found = SearchService.findPlace(
+          choice.text ?? '',
+          locations,
+          near: startPoint,
+        );
 
         if (found == null) {
           messenger.showSnackBar(
@@ -666,8 +672,9 @@ class _HomeScreenState extends State<HomeScreen> {
 
   Future<void> handleSearch(String text) async {
     final messenger = ScaffoldMessenger.of(context);
+    final query = text.trim();
 
-    if (text.trim().isEmpty) {
+    if (query.isEmpty) {
       return;
     }
 
@@ -691,97 +698,99 @@ class _HomeScreenState extends State<HomeScreen> {
       ),
     );
 
-    Map<String, dynamic>? place;
-    String? mode;
-    String? reply;
+    // 1) Ask the AI what the user means (null if it is unavailable).
+    final intent = await SearchService.ask(query, categories);
 
-    // 1) Ask the AI (Supabase Edge Function -> Gemini).
-    try {
-      final names =
-          locations.map((l) => l['name']).whereType<String>().toList();
-
-      final response = await Supabase.instance.client.functions.invoke(
-        'route-assistant',
-        body: {'text': text, 'places': names},
-      );
-
-      final data = response.data;
-
-      if (data is Map) {
-        final destination = data['destination'];
-
-        if (destination is String) {
-          for (final l in locations) {
-            if (l['name'] == destination) {
-              place = l;
-              break;
-            }
-          }
-        }
-
-        final aiMode = data['mode'];
-        const validModes = ['Fastest', 'Cheapest', 'Balanced'];
-
-        if (aiMode is String && validModes.contains(aiMode)) {
-          mode = aiMode;
-        }
-
-        final aiReply = data['reply'];
-
-        if (aiReply is String && aiReply.isNotEmpty) {
-          reply = aiReply;
-        }
-      }
-    } catch (_) {
-      // AI unavailable (offline, free limit reached...): use the rules below.
-    }
-
-    // 2) Fallback: the rule-based parser.
-    if (place == null) {
-      final result = QueryParser.parse(text, locations);
-      place = result.location;
-      mode ??= result.mode;
-      reply = null;
-    }
+    // 2) Decide: a place to go to, or a category to show.
+    final outcome = SearchService.resolve(
+      text: query,
+      intent: intent,
+      locations: locations,
+      categories: categories,
+      start: startPoint,
+    );
 
     if (!mounted) return;
 
     messenger.hideCurrentSnackBar();
 
-    final target = place;
+    final mode = outcome.mode;
 
-    if (target == null) {
-      messenger.showSnackBar(
-        const SnackBar(
-          content: Text(
-            "I couldn't find that place. Try its name, for example: "
-            'cheapest way to the Citadel.',
-          ),
-        ),
-      );
-      return;
-    }
-
-    final chosenMode = mode;
-
-    if (chosenMode != null) {
+    if (mode != null) {
       setState(() {
-        routeMode = chosenMode;
+        routeMode = mode;
       });
     }
 
-    await navigateTo(target);
+    final place = outcome.place;
+    final category = outcome.category;
 
-    if (!mounted) return;
+    if (place != null) {
+      await navigateTo(place);
 
-    if (reply != null && routeStats != null) {
-      messenger.showSnackBar(SnackBar(content: Text(reply)));
+      if (!mounted) return;
+
+      if (routeStats != null && outcome.message != null) {
+        messenger.showSnackBar(SnackBar(content: Text(outcome.message!)));
+      }
+      return;
     }
+
+    if (category != null) {
+      closeTrip();
+      selectCategory(category);
+
+      if (outcome.message != null) {
+        messenger.showSnackBar(SnackBar(content: Text(outcome.message!)));
+      }
+      return;
+    }
+
+    messenger.showSnackBar(
+      const SnackBar(
+        content: Text(
+          "I couldn't understand that. Try a place name (Tripoli Citadel) "
+          'or a kind of place (nearest pharmacy, cheapest way to a hospital).',
+        ),
+      ),
+    );
   }
 
   // ---------------------------------------------------------------------
   // UI
   // ---------------------------------------------------------------------
+
+  Future<void> confirmLogout() async {
+    final navigator = Navigator.of(context);
+
+    final sure = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Log out?'),
+        content: const Text('Are you sure you want to log out?'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('Log out'),
+          ),
+        ],
+      ),
+    );
+
+    if (sure != true) {
+      return;
+    }
+
+    await Supabase.instance.client.auth.signOut();
+
+    if (!mounted) return;
+
+    navigator.pushReplacementNamed('/login');
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -793,6 +802,7 @@ class _HomeScreenState extends State<HomeScreen> {
       appBar: AppBar(
         title: const Text('OptiRoutesNorth'),
         actions: [
+          const ThemeToggleButton(),
           IconButton(
             onPressed: () async {
               await Navigator.push(
@@ -807,13 +817,7 @@ class _HomeScreenState extends State<HomeScreen> {
             tooltip: 'My Vehicle',
           ),
           IconButton(
-            onPressed: () async {
-              await Supabase.instance.client.auth.signOut();
-
-              if (!mounted) return;
-
-              Navigator.pushReplacementNamed(context, '/login');
-            },
+            onPressed: confirmLogout,
             icon: const Icon(Icons.logout),
             tooltip: 'Log out',
           ),
@@ -827,11 +831,7 @@ class _HomeScreenState extends State<HomeScreen> {
                   mapController: mapController,
                   options: mapOptions,
                   children: [
-                    TileLayer(
-                      urlTemplate:
-                          'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
-                      userAgentPackageName: 'com.example.opti_routes_leb',
-                    ),
+                    buildMapTiles(context),
 
                     if (routePoints.isNotEmpty)
                       PolylineLayer(
@@ -906,6 +906,8 @@ class _HomeScreenState extends State<HomeScreen> {
                         ),
                       ],
                     ),
+
+                    buildMapAttribution(),
                   ],
                 ),
 
@@ -928,8 +930,7 @@ class _HomeScreenState extends State<HomeScreen> {
                             textInputAction: TextInputAction.search,
                             onSubmitted: handleSearch,
                             decoration: const InputDecoration(
-                              hintText:
-                                  'Where to? e.g. cheapest way to the Citadel',
+                              hintText: 'Where to? e.g. nearest pharmacy',
                               prefixIcon: Icon(Icons.search),
                               border: InputBorder.none,
                               contentPadding:

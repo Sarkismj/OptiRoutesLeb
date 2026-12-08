@@ -1,8 +1,13 @@
 import 'package:flutter/foundation.dart' show defaultTargetPlatform, kIsWeb;
 import 'package:flutter/material.dart';
+import 'package:flutter_map/flutter_map.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:latlong2/latlong.dart';
 import 'package:local_auth/local_auth.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
+
+import '../widgets/map_tiles.dart';
+import '../widgets/theme_toggle_button.dart';
 
 class LoginScreen extends StatefulWidget {
   const LoginScreen({super.key});
@@ -14,7 +19,11 @@ class LoginScreen extends StatefulWidget {
 class _LoginScreenState extends State<LoginScreen> {
   static const _kRememberEmailKey = 'remembered_email';
   static const _kBiometricEnabledKey = 'biometric_login_enabled';
-  static const _kRefreshTokenKey = 'supabase_refresh_token';
+  // Saved in the phone's secure storage (Android Keystore) only if the user
+  // turns on fingerprint login. Logging out does NOT delete them, so the
+  // fingerprint still works after a logout.
+  static const _kSavedEmailKey = 'biometric_saved_email';
+  static const _kSavedPasswordKey = 'biometric_saved_password';
 
   final _formKey = GlobalKey<FormState>();
   final _emailController = TextEditingController();
@@ -120,7 +129,7 @@ class _LoginScreenState extends State<LoginScreen> {
 
         if (!mounted) return;
         if (response.session != null) {
-          _showMessage('Account created. Welcome to OptiRoutesLeb!');
+          _showMessage('Account created. Welcome to OptiRoutesNorth!');
           _goToHome();
         } else {
           setState(() => _isRegisterMode = false);
@@ -134,15 +143,13 @@ class _LoginScreenState extends State<LoginScreen> {
           password: password,
         );
 
-        final refreshToken = _supabase.auth.currentSession?.refreshToken;
-        if (refreshToken != null) {
-          await _secureStorage.write(key: _kRefreshTokenKey, value: refreshToken);
-        }
-
         await _persistRememberMe();
 
         if (_biometricAvailable && !_biometricEnabled) {
-          await _promptEnableBiometrics();
+          await _promptEnableBiometrics(email, password);
+        } else if (_biometricEnabled) {
+          // Keep the saved login up to date (e.g. after a password change).
+          await _saveBiometricCredentials(email, password);
         }
 
         _goToHome();
@@ -158,7 +165,12 @@ class _LoginScreenState extends State<LoginScreen> {
     }
   }
 
-  Future<void> _promptEnableBiometrics() async {
+  Future<void> _saveBiometricCredentials(String email, String password) async {
+    await _secureStorage.write(key: _kSavedEmailKey, value: email);
+    await _secureStorage.write(key: _kSavedPasswordKey, value: password);
+  }
+
+  Future<void> _promptEnableBiometrics(String email, String password) async {
     if (!mounted || !_biometricAvailable) return;
     final enable = await showDialog<bool>(
       context: context,
@@ -181,6 +193,7 @@ class _LoginScreenState extends State<LoginScreen> {
     );
 
     if (enable == true) {
+      await _saveBiometricCredentials(email, password);
       await _secureStorage.write(key: _kBiometricEnabledKey, value: 'true');
       if (mounted) setState(() => _biometricEnabled = true);
     }
@@ -195,7 +208,7 @@ class _LoginScreenState extends State<LoginScreen> {
     setState(() => _isLoading = true);
     try {
       final authenticated = await _localAuth.authenticate(
-        localizedReason: 'Authenticate to access OptiRoutesLeb',
+        localizedReason: 'Authenticate to access OptiRoutesNorth',
       );
 
       if (!authenticated) {
@@ -203,36 +216,43 @@ class _LoginScreenState extends State<LoginScreen> {
         return;
       }
 
-      // 1. Check if Supabase already has an active session in memory
+      // 1. Already logged in (the app was only locked): go straight in.
       final current = _supabase.auth.currentSession;
       if (current != null && !current.isExpired) {
         _goToHome();
         return;
       }
 
-      // 2. Otherwise restore using the securely stored refresh token
-      final savedRefreshToken =
-          await _secureStorage.read(key: _kRefreshTokenKey);
-      if (savedRefreshToken != null && savedRefreshToken.isNotEmpty) {
-        final response = await _supabase.auth.setSession(savedRefreshToken);
-        final newRefreshToken = response.session?.refreshToken;
-        if (newRefreshToken != null) {
-          await _secureStorage.write(
-            key: _kRefreshTokenKey,
-            value: newRefreshToken,
-          );
-        }
-        if (response.session != null) {
-          _goToHome();
-          return;
-        }
+      // 2. After a logout: sign in again with the login saved on this phone.
+      final savedEmail = await _secureStorage.read(key: _kSavedEmailKey);
+      final savedPassword = await _secureStorage.read(key: _kSavedPasswordKey);
+
+      if (savedEmail == null || savedPassword == null) {
+        _showMessage(
+          'Please sign in once with email and password to turn fingerprint login on.',
+        );
+        return;
       }
 
-      _showMessage(
-        'Biometrics verified. Please sign in once with email and password to link your session.',
+      await _supabase.auth.signInWithPassword(
+        email: savedEmail,
+        password: savedPassword,
       );
+
+      _goToHome();
     } on AuthException catch (e) {
-      _showMessage('Session expired (${e.message}). Please sign in once with password.', isError: true);
+      if (e.message.toLowerCase().contains('invalid')) {
+        // The saved password is no longer valid (it was changed).
+        await _secureStorage.delete(key: _kSavedPasswordKey);
+        await _secureStorage.delete(key: _kBiometricEnabledKey);
+        if (mounted) setState(() => _biometricEnabled = false);
+        _showMessage(
+          'Your password has changed. Sign in with it once to turn fingerprint login on again.',
+          isError: true,
+        );
+      } else {
+        _showMessage(e.message, isError: true);
+      }
     } on LocalAuthException catch (e) {
       _showMessage(
         'Biometric error (${e.code.name}): ${e.description ?? ''}',
@@ -271,24 +291,44 @@ class _LoginScreenState extends State<LoginScreen> {
           FilledButton(
             onPressed: () =>
                 Navigator.pop(ctx, resetEmailController.text.trim()),
-            child: const Text('Send Link'),
+            child: const Text('Send Code'),
           ),
         ],
       ),
     );
 
-    resetEmailController.dispose();
-
     if (emailToReset == null || emailToReset.isEmpty) return;
 
     try {
       await _supabase.auth.resetPasswordForEmail(emailToReset);
-      _showMessage('Password reset email sent to $emailToReset.');
     } on AuthException catch (e) {
       _showMessage(e.message, isError: true);
+      return;
     } catch (e) {
-      _showMessage('Could not send reset email: $e', isError: true);
+      _showMessage('Could not send the code: $e', isError: true);
+      return;
     }
+
+    if (!mounted) return;
+    _showMessage('We sent a code to $emailToReset.');
+
+    final newPassword = await showDialog<String>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => _ResetCodeDialog(email: emailToReset),
+    );
+
+    if (newPassword == null || !mounted) return;
+
+    _emailController.text = emailToReset;
+    await _persistRememberMe();
+
+    if (_biometricEnabled) {
+      await _saveBiometricCredentials(emailToReset, newPassword);
+    }
+
+    _showMessage('Password changed. You are logged in.');
+    _goToHome();
   }
 
   @override
@@ -304,16 +344,58 @@ class _LoginScreenState extends State<LoginScreen> {
     final titleText = _isRegisterMode ? 'Create Account' : 'Welcome Back';
     final submitLabel = _isRegisterMode ? 'Register' : 'Login';
 
+    final scheme = Theme.of(context).colorScheme;
+
     return Scaffold(
-      appBar: AppBar(
-        title: const Text('OptiRoutesNorth'),
-      ),
-      body: Center(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.all(20),
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 420),
-            child: Form(
+      body: Stack(
+        children: [
+          // Map in the background (not interactive).
+          Positioned.fill(
+            child: IgnorePointer(
+              child: FlutterMap(
+                options: const MapOptions(
+                  initialCenter: LatLng(34.4367, 35.8497),
+                  initialZoom: 14,
+                  interactionOptions: InteractionOptions(
+                    flags: InteractiveFlag.none,
+                  ),
+                ),
+                children: [
+                  buildMapTiles(context),
+                ],
+              ),
+            ),
+          ),
+
+          // Colour wash so the form is easy to read.
+          Positioned.fill(
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  colors: [
+                    scheme.primary.withValues(alpha: 0.55),
+                    scheme.surface.withValues(alpha: 0.85),
+                  ],
+                ),
+              ),
+            ),
+          ),
+
+          SafeArea(
+            child: Stack(
+              children: [
+                Center(
+                  child: SingleChildScrollView(
+                    padding: const EdgeInsets.all(20),
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 420),
+                      child: Card(
+                        elevation: 8,
+                        child: Padding(
+                          padding: const EdgeInsets.all(20),
+                          child: Form(
               key: _formKey,
               child: Column(
                 mainAxisAlignment: MainAxisAlignment.center,
@@ -332,7 +414,7 @@ class _LoginScreenState extends State<LoginScreen> {
                   Text(
                     _isRegisterMode
                         ? 'Sign up to save routes and preferences for North Lebanon'
-                        : 'Sign in to OptiRoutesLeb',
+                        : 'Sign in to OptiRoutesNorth',
                     style: Theme.of(context).textTheme.bodyMedium,
                     textAlign: TextAlign.center,
                   ),
@@ -487,16 +569,200 @@ class _LoginScreenState extends State<LoginScreen> {
                       child: OutlinedButton.icon(
                         onPressed: _isLoading ? null : _loginWithBiometrics,
                         icon: const Icon(Icons.fingerprint),
-                        label: const Text('Sign in with Fingerprint / Biometrics'),
+                        label: const Text('Use fingerprint'),
                       ),
                     ),
                   ],
                 ],
               ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                const Positioned(
+                  top: 4,
+                  right: 8,
+                  child: ThemeToggleButton(),
+                ),
+              ],
             ),
           ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Second step of "Forgot password": the code from the email + a new password.
+/// Pops with the new password when it worked.
+class _ResetCodeDialog extends StatefulWidget {
+  const _ResetCodeDialog({required this.email});
+
+  final String email;
+
+  @override
+  State<_ResetCodeDialog> createState() => _ResetCodeDialogState();
+}
+
+class _ResetCodeDialogState extends State<_ResetCodeDialog> {
+  final codeController = TextEditingController();
+  final passwordController = TextEditingController();
+  final confirmController = TextEditingController();
+
+  bool obscure = true;
+  bool busy = false;
+  String? error;
+
+  @override
+  void dispose() {
+    codeController.dispose();
+    passwordController.dispose();
+    confirmController.dispose();
+    super.dispose();
+  }
+
+  Future<void> save() async {
+    final code = codeController.text.trim();
+    final password = passwordController.text;
+
+    if (code.isEmpty) {
+      setState(() => error = 'Enter the code from the email.');
+      return;
+    }
+
+    if (password.length < 6) {
+      setState(() => error = 'Use at least 6 characters.');
+      return;
+    }
+
+    if (password != confirmController.text) {
+      setState(() => error = 'The passwords do not match.');
+      return;
+    }
+
+    setState(() {
+      busy = true;
+      error = null;
+    });
+
+    try {
+      final auth = Supabase.instance.client.auth;
+
+      await auth.verifyOTP(
+        type: OtpType.recovery,
+        email: widget.email,
+        token: code,
+      );
+      await auth.updateUser(UserAttributes(password: password));
+
+      if (!mounted) return;
+      Navigator.pop(context, password);
+    } on AuthException catch (e) {
+      if (mounted) {
+        setState(() {
+          busy = false;
+          error = e.message;
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          busy = false;
+          error = 'Something went wrong: $e';
+        });
+      }
+    }
+  }
+
+  Future<void> resend() async {
+    try {
+      await Supabase.instance.client.auth.resetPasswordForEmail(widget.email);
+
+      if (mounted) {
+        setState(() => error = 'A new code was sent to ${widget.email}.');
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() => error = 'Could not send the code: $e');
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Enter your code'),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text('We sent a code to ${widget.email}.'),
+            const SizedBox(height: 12),
+            TextField(
+              controller: codeController,
+              keyboardType: TextInputType.number,
+              decoration: const InputDecoration(
+                labelText: 'Code from the email',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: passwordController,
+              obscureText: obscure,
+              decoration: InputDecoration(
+                labelText: 'New password',
+                border: const OutlineInputBorder(),
+                suffixIcon: IconButton(
+                  icon: Icon(obscure ? Icons.visibility : Icons.visibility_off),
+                  onPressed: () => setState(() => obscure = !obscure),
+                ),
+              ),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: confirmController,
+              obscureText: obscure,
+              decoration: const InputDecoration(
+                labelText: 'Confirm new password',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            if (error != null) ...[
+              const SizedBox(height: 12),
+              Text(
+                error!,
+                style: TextStyle(color: Theme.of(context).colorScheme.error),
+              ),
+            ],
+            Align(
+              alignment: Alignment.centerLeft,
+              child: TextButton(
+                onPressed: busy ? null : resend,
+                child: const Text('Send the code again'),
+              ),
+            ),
+          ],
         ),
       ),
+      actions: [
+        TextButton(
+          onPressed: busy ? null : () => Navigator.pop(context),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: busy ? null : save,
+          child: busy
+              ? const SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : const Text('Set password'),
+        ),
+      ],
     );
   }
 }

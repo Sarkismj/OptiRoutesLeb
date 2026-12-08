@@ -5,10 +5,13 @@ import 'package:latlong2/latlong.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../services/location_service.dart';
-import '../services/query_parser.dart';
 import '../services/route_scoring.dart';
 import '../services/routing_service.dart';
+import '../services/search_service.dart';
+import '../widgets/add_place_dialog.dart';
+import '../widgets/category_bar.dart';
 import '../widgets/start_chooser.dart';
+import '../widgets/theme_toggle_button.dart';
 import '../widgets/trip_panel.dart';
 import 'vehicle_screen.dart';
 
@@ -41,6 +44,9 @@ class _HomeScreenState extends State<HomeScreen> {
   // "Choose on the map" mode: the next tap sets the start.
   bool pickingStart = false;
   Map<String, dynamic>? pendingDestination;
+
+  // Category chosen in the chip bar (null = no pins shown).
+  String? activeCategory;
 
   // Where the trip goes.
   Map<String, dynamic>? selectedDestination;
@@ -76,8 +82,95 @@ class _HomeScreenState extends State<HomeScreen> {
     ),
   );
 
+  /// Best route of each mode, so the panel can compare them.
+  Map<String, RouteStats> get modeStats {
+    final result = <String, RouteStats>{};
+
+    if (availableRoutes.isEmpty) {
+      return result;
+    }
+
+    for (final mode in const ['Fastest', 'Cheapest', 'Balanced']) {
+      result[mode] = scoring.statsFor(scoring.chooseBest(availableRoutes, mode));
+    }
+
+    return result;
+  }
+
   RouteScoring get scoring =>
       RouteScoring(fuelConsumption: fuelConsumption, fuelPrice: fuelPrice);
+
+  /// Distinct categories found in the table, most common first.
+  List<String> get categories {
+    final counts = <String, int>{};
+
+    for (final l in locations) {
+      final c = (l['category'] ?? '').toString().trim();
+      // Towns are searchable, but they don't get a chip on the map.
+      if (c.isNotEmpty && c != 'Town') {
+        counts[c] = (counts[c] ?? 0) + 1;
+      }
+    }
+
+    final names = counts.keys.toList()
+      ..sort((a, b) => counts[b]!.compareTo(counts[a]!));
+
+    return names;
+  }
+
+  /// Places whose pins are on the map right now.
+  List<Map<String, dynamic>> get visiblePlaces {
+    final category = activeCategory;
+    final result = <Map<String, dynamic>>[];
+
+    if (category != null) {
+      result.addAll(
+        locations.where((l) => (l['category'] ?? '').toString() == category),
+      );
+    }
+
+    // The destination of a trip always keeps its pin.
+    final destination = selectedDestination;
+    if (destination != null &&
+        !identical(destination, droppedPin) &&
+        !result.contains(destination)) {
+      result.add(destination);
+    }
+
+    return result;
+  }
+
+  void selectCategory(String? category) {
+    setState(() {
+      activeCategory = category;
+    });
+
+    // Zoom out/in so the new pins are all visible (not during a trip).
+    if (category == null || selectedDestination != null) {
+      return;
+    }
+
+    final points = locations
+        .where((l) => (l['category'] ?? '').toString() == category)
+        .map(pointOf)
+        .toList();
+
+    if (points.isEmpty) {
+      return;
+    }
+
+    try {
+      mapController.fitCamera(
+        CameraFit.bounds(
+          bounds: LatLngBounds.fromPoints(points),
+          padding: const EdgeInsets.fromLTRB(50, 170, 50, 80),
+          maxZoom: 15,
+        ),
+      );
+    } catch (error) {
+      debugPrint('CATEGORY fit error: $error');
+    }
+  }
 
   @override
   void initState() {
@@ -237,7 +330,7 @@ class _HomeScreenState extends State<HomeScreen> {
       mapController.fitCamera(
         CameraFit.bounds(
           bounds: LatLngBounds.fromPoints(routePoints),
-          padding: const EdgeInsets.fromLTRB(40, 110, 40, 120),
+          padding: const EdgeInsets.fromLTRB(40, 170, 40, 120),
           maxZoom: 16,
         ),
       );
@@ -293,6 +386,8 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   void closeTrip() {
+    ScaffoldMessenger.of(context).hideCurrentSnackBar();
+
     setState(() {
       selectedDestination = null;
       availableRoutes = [];
@@ -337,8 +432,11 @@ class _HomeScreenState extends State<HomeScreen> {
         return;
 
       case StartChoiceType.typed:
-        final found =
-            QueryParser.parse(choice.text ?? '', locations).location;
+        final found = SearchService.findPlace(
+          choice.text ?? '',
+          locations,
+          near: startPoint,
+        );
 
         if (found == null) {
           messenger.showSnackBar(
@@ -366,6 +464,12 @@ class _HomeScreenState extends State<HomeScreen> {
 
   void handleMapTap(TapPosition tapPosition, LatLng point) {
     if (!pickingStart) {
+      // Tapping empty map clears the category pins.
+      if (activeCategory != null) {
+        setState(() {
+          activeCategory = null;
+        });
+      }
       return;
     }
 
@@ -408,7 +512,12 @@ class _HomeScreenState extends State<HomeScreen> {
         duration: const Duration(seconds: 8),
         action: SnackBarAction(
           label: 'GO THERE',
-          onPressed: () => beginTrip(pin),
+          onPressed: () {
+            // Ignore it if the pin was removed in the meantime.
+            if (identical(droppedPin, pin)) {
+              beginTrip(pin);
+            }
+          },
         ),
       ),
     );
@@ -460,6 +569,48 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
+  /// Saves the dropped pin as a real place in the Supabase table.
+  Future<void> savePin(Map<String, dynamic> pin) async {
+    final messenger = ScaffoldMessenger.of(context);
+
+    final result = await showAddPlaceDialog(context, categories);
+
+    if (result == null || !mounted) {
+      return;
+    }
+
+    try {
+      await Supabase.instance.client.from('locations').insert({
+        'name': result.name,
+        'category': result.category,
+        'description': 'Added from the app',
+        'latitude': pin['latitude'],
+        'longitude': pin['longitude'],
+      });
+
+      await loadLocations();
+
+      if (!mounted) return;
+
+      setState(() {
+        droppedPin = null;
+        activeCategory = result.category;
+      });
+
+      messenger.showSnackBar(
+        SnackBar(content: Text('Saved "${result.name}".')),
+      );
+    } catch (error) {
+      debugPrint('SAVE PLACE error: $error');
+
+      messenger.showSnackBar(
+        const SnackBar(
+          content: Text('Could not save this place. Check the Supabase rule.'),
+        ),
+      );
+    }
+  }
+
   void showDroppedPinSheet(Map<String, dynamic> pin) {
     showModalBottomSheet(
       context: context,
@@ -488,9 +639,18 @@ class _HomeScreenState extends State<HomeScreen> {
                   label: const Text('Go there'),
                 ),
               ),
+              OutlinedButton.icon(
+                onPressed: () {
+                  Navigator.pop(sheetContext);
+                  savePin(pin);
+                },
+                icon: const Icon(Icons.add_location_alt),
+                label: const Text('Save as a place'),
+              ),
               TextButton.icon(
                 onPressed: () {
                   Navigator.pop(sheetContext);
+                  ScaffoldMessenger.of(context).hideCurrentSnackBar();
                   setState(() {
                     droppedPin = null;
                   });
@@ -511,8 +671,9 @@ class _HomeScreenState extends State<HomeScreen> {
 
   Future<void> handleSearch(String text) async {
     final messenger = ScaffoldMessenger.of(context);
+    final query = text.trim();
 
-    if (text.trim().isEmpty) {
+    if (query.isEmpty) {
       return;
     }
 
@@ -536,97 +697,111 @@ class _HomeScreenState extends State<HomeScreen> {
       ),
     );
 
-    Map<String, dynamic>? place;
-    String? mode;
-    String? reply;
+    // 1) Ask the AI what the user means (null if it is unavailable).
+    final intent = await SearchService.ask(query, categories);
 
-    // 1) Ask the AI (Supabase Edge Function -> Gemini).
-    try {
-      final names =
-          locations.map((l) => l['name']).whereType<String>().toList();
-
-      final response = await Supabase.instance.client.functions.invoke(
-        'route-assistant',
-        body: {'text': text, 'places': names},
-      );
-
-      final data = response.data;
-
-      if (data is Map) {
-        final destination = data['destination'];
-
-        if (destination is String) {
-          for (final l in locations) {
-            if (l['name'] == destination) {
-              place = l;
-              break;
-            }
-          }
-        }
-
-        final aiMode = data['mode'];
-        const validModes = ['Fastest', 'Cheapest', 'Balanced'];
-
-        if (aiMode is String && validModes.contains(aiMode)) {
-          mode = aiMode;
-        }
-
-        final aiReply = data['reply'];
-
-        if (aiReply is String && aiReply.isNotEmpty) {
-          reply = aiReply;
-        }
-      }
-    } catch (_) {
-      // AI unavailable (offline, free limit reached...): use the rules below.
-    }
-
-    // 2) Fallback: the rule-based parser.
-    if (place == null) {
-      final result = QueryParser.parse(text, locations);
-      place = result.location;
-      mode ??= result.mode;
-      reply = null;
-    }
+    // 2) Decide: a place to go to, or a category to show.
+    final outcome = SearchService.resolve(
+      text: query,
+      intent: intent,
+      locations: locations,
+      categories: categories,
+      start: startPoint,
+    );
 
     if (!mounted) return;
 
     messenger.hideCurrentSnackBar();
 
-    final target = place;
+    final mode = outcome.mode;
 
-    if (target == null) {
-      messenger.showSnackBar(
-        const SnackBar(
-          content: Text(
-            "I couldn't find that place. Try its name, for example: "
-            'cheapest way to the Citadel.',
-          ),
-        ),
-      );
-      return;
-    }
-
-    final chosenMode = mode;
-
-    if (chosenMode != null) {
+    if (mode != null) {
       setState(() {
-        routeMode = chosenMode;
+        routeMode = mode;
       });
     }
 
-    await navigateTo(target);
+    final place = outcome.place;
+    final category = outcome.category;
 
-    if (!mounted) return;
+    if (place != null) {
+      await navigateTo(place);
 
-    if (reply != null && routeStats != null) {
-      messenger.showSnackBar(SnackBar(content: Text(reply)));
+      if (!mounted) return;
+
+      if (routeStats != null && outcome.message != null) {
+        messenger.showSnackBar(SnackBar(content: Text(outcome.message!)));
+      }
+      return;
     }
+
+    if (category != null) {
+      closeTrip();
+      selectCategory(category);
+
+      if (outcome.message != null) {
+        messenger.showSnackBar(SnackBar(content: Text(outcome.message!)));
+      }
+      return;
+    }
+
+    messenger.showSnackBar(
+      const SnackBar(
+        content: Text(
+          "I couldn't understand that. Try a place name (Tripoli Citadel) "
+          'or a kind of place (nearest pharmacy, cheapest way to a hospital).',
+        ),
+      ),
+    );
   }
 
   // ---------------------------------------------------------------------
   // UI
   // ---------------------------------------------------------------------
+
+  Future<void> confirmLogout() async {
+    final navigator = Navigator.of(context);
+
+    final sure = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Log out?'),
+        content: const Text('Are you sure you want to log out?'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('Log out'),
+          ),
+        ],
+      ),
+    );
+
+    if (sure != true) {
+      return;
+    }
+
+    await Supabase.instance.client.auth.signOut();
+
+    if (!mounted) return;
+
+    navigator.pushReplacementNamed('/login');
+  }
+
+  /// Map tiles, inverted in dark mode.
+  Widget buildTiles(BuildContext context) {
+    final tiles = TileLayer(
+      urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+      userAgentPackageName: 'com.example.opti_routes_leb',
+    );
+
+    return Theme.of(context).brightness == Brightness.dark
+        ? darkModeTilesContainerBuilder(context, tiles)
+        : tiles;
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -638,6 +813,7 @@ class _HomeScreenState extends State<HomeScreen> {
       appBar: AppBar(
         title: const Text('OptiRoutesNorth'),
         actions: [
+          const ThemeToggleButton(),
           IconButton(
             onPressed: () async {
               await Navigator.push(
@@ -652,13 +828,7 @@ class _HomeScreenState extends State<HomeScreen> {
             tooltip: 'My Vehicle',
           ),
           IconButton(
-            onPressed: () async {
-              await Supabase.instance.client.auth.signOut();
-
-              if (!mounted) return;
-
-              Navigator.pushReplacementNamed(context, '/login');
-            },
+            onPressed: confirmLogout,
             icon: const Icon(Icons.logout),
             tooltip: 'Log out',
           ),
@@ -672,11 +842,7 @@ class _HomeScreenState extends State<HomeScreen> {
                   mapController: mapController,
                   options: mapOptions,
                   children: [
-                    TileLayer(
-                      urlTemplate:
-                          'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
-                      userAgentPackageName: 'com.example.opti_routes_leb',
-                    ),
+                    buildTiles(context),
 
                     if (routePoints.isNotEmpty)
                       PolylineLayer(
@@ -688,9 +854,11 @@ class _HomeScreenState extends State<HomeScreen> {
                         ],
                       ),
 
-                    // Places from Supabase (red pins)
+                    // Places of the chosen category + trip destination (red pins)
                     MarkerLayer(
-                      markers: locations.map((location) {
+                      // Keep pins upright when the map is rotated.
+                      rotate: true,
+                      markers: visiblePlaces.map((location) {
                         return Marker(
                           point: pointOf(location),
                           width: 60,
@@ -711,6 +879,8 @@ class _HomeScreenState extends State<HomeScreen> {
                     // Dropped pin (orange)
                     if (pin != null)
                       MarkerLayer(
+                        // Keep pins upright when the map is rotated.
+                        rotate: true,
                         markers: [
                           Marker(
                             point: pointOf(pin),
@@ -731,6 +901,8 @@ class _HomeScreenState extends State<HomeScreen> {
 
                     // Trip start (green)
                     MarkerLayer(
+                      // Keep pins upright when the map is rotated.
+                      rotate: true,
                       markers: [
                         Marker(
                           point: startPoint,
@@ -748,51 +920,66 @@ class _HomeScreenState extends State<HomeScreen> {
                   ],
                 ),
 
-                // Search box
+                // Search box, category chips and the "pick your start" banner,
+                // stacked in one column so they can never overlap.
                 Positioned(
-                  top: 12,
-                  left: 12,
-                  right: 12,
-                  child: Card(
-                    elevation: 4,
-                    child: TextField(
-                      controller: searchController,
-                      textInputAction: TextInputAction.search,
-                      onSubmitted: handleSearch,
-                      decoration: const InputDecoration(
-                        hintText: 'Where to? e.g. cheapest way to the Citadel',
-                        prefixIcon: Icon(Icons.search),
-                        border: InputBorder.none,
-                        contentPadding: EdgeInsets.symmetric(vertical: 14),
-                      ),
-                    ),
-                  ),
-                ),
-
-                // "Tap the map to choose your start" banner
-                if (pickingStart)
-                  Positioned(
-                    top: 68,
-                    left: 12,
-                    right: 12,
-                    child: Card(
-                      color: Colors.green.shade50,
-                      child: ListTile(
-                        dense: true,
-                        leading: const Icon(Icons.touch_app),
-                        title: const Text('Tap the map to set your start'),
-                        trailing: TextButton(
-                          onPressed: () {
-                            setState(() {
-                              pickingStart = false;
-                              pendingDestination = null;
-                            });
-                          },
-                          child: const Text('Cancel'),
+                  top: 8,
+                  left: 0,
+                  right: 0,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 12),
+                        child: Card(
+                          margin: EdgeInsets.zero,
+                          elevation: 4,
+                          child: TextField(
+                            controller: searchController,
+                            textInputAction: TextInputAction.search,
+                            onSubmitted: handleSearch,
+                            decoration: const InputDecoration(
+                              hintText:
+                                  'Where to? e.g. cheapest way to the Citadel',
+                              prefixIcon: Icon(Icons.search),
+                              border: InputBorder.none,
+                              contentPadding:
+                                  EdgeInsets.symmetric(vertical: 14),
+                            ),
+                          ),
                         ),
                       ),
-                    ),
+                      const SizedBox(height: 10),
+                      CategoryBar(
+                        categories: categories,
+                        selected: activeCategory,
+                        onSelected: selectCategory,
+                      ),
+                      if (pickingStart)
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+                          child: Card(
+                            margin: EdgeInsets.zero,
+                            color: Colors.green.shade50,
+                            child: ListTile(
+                              dense: true,
+                              leading: const Icon(Icons.touch_app),
+                              title: const Text('Tap the map to set your start'),
+                              trailing: TextButton(
+                                onPressed: () {
+                                  setState(() {
+                                    pickingStart = false;
+                                    pendingDestination = null;
+                                  });
+                                },
+                                child: const Text('Cancel'),
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
                   ),
+                ),
 
                 // Slim trip panel (tap it to expand)
                 if (destination != null)
@@ -810,6 +997,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       durationMin: stats?.durationMin,
                       fuelLiters: stats?.fuelLiters,
                       cost: stats?.cost,
+                      modeStats: modeStats.isEmpty ? null : modeStats,
                       onModeChanged: (mode) {
                         setState(() {
                           routeMode = mode;
