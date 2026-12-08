@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import '../services/route_scoring.dart';
+
 /// Slim trip summary shown at the bottom of the map.
 /// Collapsed: destination + distance, time and cost on one line.
 /// Tap it to expand the route modes and extra details.
@@ -17,6 +19,7 @@ class TripPanel extends StatefulWidget {
     this.durationMin,
     this.fuelLiters,
     this.cost,
+    this.modeStats,
   });
 
   final String destinationName;
@@ -30,6 +33,9 @@ class TripPanel extends StatefulWidget {
   final double? durationMin;
   final double? fuelLiters;
   final double? cost;
+
+  /// Stats of the best route for each mode, to compare them side by side.
+  final Map<String, RouteStats>? modeStats;
 
   @override
   State<TripPanel> createState() => _TripPanelState();
@@ -67,6 +73,100 @@ class _TripPanelState extends State<TripPanel> {
     }
 
     return parts.join(' · ');
+  }
+
+  String _statsLine(RouteStats? stats) {
+    if (stats == null) {
+      return '';
+    }
+
+    final parts = <String>[
+      '${stats.distanceKm.toStringAsFixed(1)} km',
+      '${stats.durationMin.round()} min',
+    ];
+
+    final cost = stats.cost;
+    if (cost != null) {
+      parts.add('\$${cost.toStringAsFixed(2)}');
+    }
+
+    return parts.join(' · ');
+  }
+
+  Widget _modeRow(String mode, String label) {
+    final selected = widget.routeMode == mode;
+
+    return InkWell(
+      borderRadius: BorderRadius.circular(8),
+      onTap: () => widget.onModeChanged(mode),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 6),
+        child: Row(
+          children: [
+            Icon(
+              selected ? Icons.radio_button_checked : Icons.radio_button_off,
+              size: 20,
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                label,
+                style: TextStyle(
+                  fontSize: 13,
+                  fontWeight: selected ? FontWeight.bold : FontWeight.normal,
+                ),
+              ),
+            ),
+            Text(
+              _statsLine(widget.modeStats?[mode]),
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: selected ? FontWeight.bold : FontWeight.normal,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// "Cheapest saves $0.40 and costs 3 min more than Fastest."
+  String? _savingsText() {
+    final stats = widget.modeStats;
+
+    if (stats == null) {
+      return null;
+    }
+
+    final fastest = stats['Fastest'];
+    final cheapest = stats['Cheapest'];
+
+    if (fastest == null || cheapest == null) {
+      return null;
+    }
+
+    final fastCost = fastest.cost;
+    final cheapCost = cheapest.cost;
+    final extraMin = (cheapest.durationMin - fastest.durationMin).round();
+
+    if (fastCost != null && cheapCost != null) {
+      final saved = fastCost - cheapCost;
+
+      if (saved <= 0.005) {
+        return 'Fastest is also the cheapest on this trip.';
+      }
+
+      return 'Cheapest saves \$${saved.toStringAsFixed(2)} and takes '
+          '$extraMin min more than Fastest.';
+    }
+
+    final fuelDiff = fastest.fuelIndex - cheapest.fuelIndex;
+
+    if (fuelDiff <= 0.01) {
+      return 'Fastest is also the most fuel-efficient on this trip.';
+    }
+
+    return 'Cheapest uses less fuel and takes $extraMin min more than Fastest.';
   }
 
   @override
@@ -154,18 +254,19 @@ class _TripPanelState extends State<TripPanel> {
                           style: TextStyle(fontSize: 12),
                         ),
                       const SizedBox(height: 8),
-                      Wrap(
-                        spacing: 8,
-                        children: [
-                          for (final entry in _modeLabels.entries)
-                            ChoiceChip(
-                              label: Text(entry.value),
-                              selected: widget.routeMode == entry.key,
-                              onSelected: (_) =>
-                                  widget.onModeChanged(entry.key),
+                      for (final entry in _modeLabels.entries)
+                        _modeRow(entry.key, entry.value),
+                      if (_savingsText() != null)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 6),
+                          child: Text(
+                            _savingsText()!,
+                            style: const TextStyle(
+                              fontSize: 12,
+                              fontStyle: FontStyle.italic,
                             ),
-                        ],
-                      ),
+                          ),
+                        ),
                       TextButton.icon(
                         onPressed: widget.onChangeStart,
                         icon: const Icon(Icons.edit_location_alt),
