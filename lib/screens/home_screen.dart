@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:geolocator/geolocator.dart';
@@ -5,12 +7,18 @@ import 'package:latlong2/latlong.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../services/location_service.dart';
+import '../services/query_parser.dart';
 import '../services/route_scoring.dart';
 import '../services/routing_service.dart';
+import '../services/saved_places_service.dart';
+import '../services/search_history.dart';
+import '../services/trip_log_service.dart';
 import '../services/search_service.dart';
 import '../widgets/add_place_dialog.dart';
 import '../widgets/category_bar.dart';
 import '../widgets/map_tiles.dart';
+import '../widgets/save_place_dialog.dart';
+import '../widgets/search_panel.dart';
 import '../widgets/start_chooser.dart';
 import '../widgets/theme_toggle_button.dart';
 import '../widgets/trip_panel.dart';
@@ -31,6 +39,29 @@ class _HomeScreenState extends State<HomeScreen> {
   final MapController mapController = MapController();
   final RoutingService routingService = RoutingService();
   final TextEditingController searchController = TextEditingController();
+  final FocusNode searchFocus = FocusNode();
+
+  // Example sentences that rotate in the search box.
+  static const List<String> hintExamples = [
+    'Try: nearest pharmacy',
+    'Try: cheapest way to Zgharta',
+    'Try: show restaurants',
+    'Try: fastest way to a hospital',
+    'Try: nearest gas station',
+    'Try: supermarket near me',
+    'Try: take me to Tripoli Citadel',
+    'Try: cafes in Tripoli',
+    'Try: nearest bank',
+    'Try: balanced route to a hotel',
+  ];
+
+  int hintIndex = 0;
+  Timer? hintTimer;
+  List<String> recentSearches = [];
+  List<SavedPlace> savedPlaces = [];
+
+  // True once the user pressed Start for the route on screen.
+  bool tripLogged = false;
 
   List<Map<String, dynamic>> locations = [];
   bool isLoading = true;
@@ -179,12 +210,199 @@ class _HomeScreenState extends State<HomeScreen> {
     loadLocations();
     getUserLocation();
     loadVehicle();
+    loadRecentSearches();
+    loadSavedPlaces();
+
+    searchFocus.addListener(() {
+      if (mounted) setState(() {});
+    });
+    searchController.addListener(() {
+      if (mounted) setState(() {});
+    });
+
+    // Change the example in the search box every 3 seconds.
+    hintTimer = Timer.periodic(const Duration(seconds: 3), (_) {
+      if (mounted && !searchFocus.hasFocus) {
+        setState(() {
+          hintIndex = (hintIndex + 1) % hintExamples.length;
+        });
+      }
+    });
   }
 
   @override
   void dispose() {
+    hintTimer?.cancel();
+    searchFocus.dispose();
     searchController.dispose();
     super.dispose();
+  }
+
+  Future<void> loadRecentSearches() async {
+    final items = await SearchHistory.load();
+
+    if (!mounted) return;
+
+    setState(() {
+      recentSearches = items;
+    });
+  }
+
+  Future<void> loadSavedPlaces() async {
+    final items = await SavedPlacesService.load();
+
+    if (!mounted) return;
+
+    setState(() {
+      savedPlaces = items;
+    });
+  }
+
+  void pickSaved(SavedPlace place) {
+    searchFocus.unfocus();
+    beginTrip(place.toPlaceMap());
+  }
+
+  void explainEmptyKind(String kind) {
+    final what = kind == 'home'
+        ? 'your home is'
+        : kind == 'work'
+            ? 'your work is'
+            : 'the place is';
+
+    searchFocus.unfocus();
+
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(
+            'Long-press the map where $what, tap the orange pin, '
+            'then "Save to my places".',
+          ),
+          duration: const Duration(seconds: 6),
+        ),
+      );
+  }
+
+  Future<void> confirmRemoveSaved(SavedPlace place) async {
+    final sure = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text('Remove "${place.label}"?'),
+        content: const Text('It will be removed from your saved places.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('Remove'),
+          ),
+        ],
+      ),
+    );
+
+    if (sure != true) return;
+
+    try {
+      await SavedPlacesService.remove(place.id);
+    } catch (error) {
+      debugPrint('REMOVE SAVED error: $error');
+    }
+
+    loadSavedPlaces();
+  }
+
+  /// Saves the dropped pin to the user's own places (Home, Work, family...).
+  Future<void> saveToMyPlaces(Map<String, dynamic> pin) async {
+    final messenger = ScaffoldMessenger.of(context);
+
+    final choice = await showSavePlaceDialog(context);
+
+    if (choice == null || !mounted) {
+      return;
+    }
+
+    try {
+      await SavedPlacesService.add(
+        kind: choice.kind,
+        label: choice.label,
+        latitude: (pin['latitude'] as num).toDouble(),
+        longitude: (pin['longitude'] as num).toDouble(),
+      );
+
+      await loadSavedPlaces();
+
+      if (!mounted) return;
+
+      setState(() {
+        droppedPin = null;
+      });
+
+      messenger.showSnackBar(
+        SnackBar(content: Text('Saved "${choice.label}" to your places.')),
+      );
+    } catch (error) {
+      debugPrint('SAVE TO MY PLACES error: $error');
+
+      messenger.showSnackBar(
+        const SnackBar(
+          content: Text('Could not save. Check the saved_places table rule.'),
+        ),
+      );
+    }
+  }
+
+  /// The favorite (star) saved at the same spot as [place], if any.
+  SavedPlace? favoriteFor(Map<String, dynamic> place) {
+    final lat = (place['latitude'] as num).toDouble();
+    final lng = (place['longitude'] as num).toDouble();
+
+    for (final saved in savedPlaces) {
+      if (saved.kind == 'favorite' &&
+          (saved.latitude - lat).abs() < 0.00001 &&
+          (saved.longitude - lng).abs() < 0.00001) {
+        return saved;
+      }
+    }
+
+    return null;
+  }
+
+  Future<void> toggleFavorite(Map<String, dynamic> place) async {
+    try {
+      final existing = favoriteFor(place);
+
+      if (existing != null) {
+        await SavedPlacesService.remove(existing.id);
+      } else {
+        await SavedPlacesService.add(
+          kind: 'favorite',
+          label: (place['name'] ?? 'Favorite').toString(),
+          latitude: (place['latitude'] as num).toDouble(),
+          longitude: (place['longitude'] as num).toDouble(),
+        );
+      }
+
+      await loadSavedPlaces();
+    } catch (error) {
+      debugPrint('FAVORITE error: $error');
+
+      if (!mounted) return;
+
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Could not update your favorites.'),
+        ),
+      );
+    }
+  }
+
+  void pickSearch(String text) {
+    searchFocus.unfocus();
+    handleSearch(text);
   }
 
   // ---------------------------------------------------------------------
@@ -349,6 +567,7 @@ class _HomeScreenState extends State<HomeScreen> {
       routePoints = [];
       routeStats = null;
       isRouting = true;
+      tripLogged = false;
     });
 
     try {
@@ -384,6 +603,45 @@ class _HomeScreenState extends State<HomeScreen> {
         ),
       );
     }
+  }
+
+  /// The user pressed Start: remember the trip.
+  Future<void> startTrip() async {
+    final destination = selectedDestination;
+    final stats = routeStats;
+
+    if (destination == null || stats == null) {
+      return;
+    }
+
+    final messenger = ScaffoldMessenger.of(context);
+
+    setState(() {
+      tripLogged = true;
+    });
+
+    final saved = await TripLogService.log(
+      start: startPoint,
+      destination: pointOf(destination),
+      destinationName: (destination['name'] ?? 'Destination').toString(),
+      destinationCategory: destination['category']?.toString(),
+      mode: routeMode,
+      distanceKm: stats.distanceKm,
+      durationMin: stats.durationMin,
+      fuelLiters: stats.fuelLiters,
+      cost: stats.cost,
+    );
+
+    messenger.hideCurrentSnackBar();
+    messenger.showSnackBar(
+      SnackBar(
+        content: Text(
+          saved
+              ? 'Trip started. Drive safe! It is saved in your trip history.'
+              : 'Trip started (it could not be saved to your history).',
+        ),
+      ),
+    );
   }
 
   void closeTrip() {
@@ -464,6 +722,9 @@ class _HomeScreenState extends State<HomeScreen> {
   // ---------------------------------------------------------------------
 
   void handleMapTap(TapPosition tapPosition, LatLng point) {
+    // Close the keyboard and the search panel.
+    searchFocus.unfocus();
+
     if (!pickingStart) {
       // Tapping empty map clears the category pins.
       if (activeCategory != null) {
@@ -532,39 +793,63 @@ class _HomeScreenState extends State<HomeScreen> {
     showModalBottomSheet(
       context: context,
       builder: (sheetContext) {
-        return Padding(
-          padding: const EdgeInsets.all(20),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                place['name'] ?? 'Unknown location',
-                style: const TextStyle(
-                  fontSize: 22,
-                  fontWeight: FontWeight.bold,
-                ),
+        return StatefulBuilder(
+          builder: (context, setSheetState) {
+            final isFavorite = favoriteFor(place) != null;
+
+            return Padding(
+              padding: const EdgeInsets.all(20),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          place['name'] ?? 'Unknown location',
+                          style: const TextStyle(
+                            fontSize: 22,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                      ),
+                      IconButton(
+                        tooltip:
+                            isFavorite ? 'Remove bookmark' : 'Bookmark this place',
+                        onPressed: () async {
+                          await toggleFavorite(place);
+                          setSheetState(() {});
+                        },
+                        icon: Icon(
+                          isFavorite ? Icons.star : Icons.star_border,
+                          color: isFavorite ? Colors.amber : null,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  Text('Category: ${place['category'] ?? 'Unknown'}'),
+                  const SizedBox(height: 8),
+                  Text(place['description'] ?? 'No description available'),
+                  const SizedBox(height: 8),
+                  Text('Address: ${place['address'] ?? 'Not available'}'),
+                  const SizedBox(height: 20),
+                  SizedBox(
+                    width: double.infinity,
+                    child: ElevatedButton.icon(
+                      onPressed: () {
+                        Navigator.pop(sheetContext);
+                        beginTrip(place);
+                      },
+                      icon: const Icon(Icons.navigation),
+                      label: const Text('Navigate Here'),
+                    ),
+                  ),
+                ],
               ),
-              const SizedBox(height: 8),
-              Text('Category: ${place['category'] ?? 'Unknown'}'),
-              const SizedBox(height: 8),
-              Text(place['description'] ?? 'No description available'),
-              const SizedBox(height: 8),
-              Text('Address: ${place['address'] ?? 'Not available'}'),
-              const SizedBox(height: 20),
-              SizedBox(
-                width: double.infinity,
-                child: ElevatedButton.icon(
-                  onPressed: () {
-                    Navigator.pop(sheetContext);
-                    beginTrip(place);
-                  },
-                  icon: const Icon(Icons.navigation),
-                  label: const Text('Navigate Here'),
-                ),
-              ),
-            ],
-          ),
+            );
+          },
         );
       },
     );
@@ -643,10 +928,18 @@ class _HomeScreenState extends State<HomeScreen> {
               OutlinedButton.icon(
                 onPressed: () {
                   Navigator.pop(sheetContext);
+                  saveToMyPlaces(pin);
+                },
+                icon: const Icon(Icons.bookmark_add_outlined),
+                label: const Text('Save to my places'),
+              ),
+              OutlinedButton.icon(
+                onPressed: () {
+                  Navigator.pop(sheetContext);
                   savePin(pin);
                 },
                 icon: const Icon(Icons.add_location_alt),
-                label: const Text('Save as a place'),
+                label: const Text('Add to the map (for everyone)'),
               ),
               TextButton.icon(
                 onPressed: () {
@@ -690,6 +983,27 @@ class _HomeScreenState extends State<HomeScreen> {
     FocusScope.of(context).unfocus();
     searchController.clear();
 
+    // 0) "take me home", "cheapest way to work", "grandma"...
+    final savedMatch = SearchService.findPlace(
+      query,
+      savedPlaces.map((s) => s.toPlaceMap()).toList(),
+      near: startPoint,
+    );
+
+    if (savedMatch != null) {
+      final savedMode = QueryParser.parse(query, const []).mode;
+
+      if (savedMode != null) {
+        setState(() {
+          routeMode = savedMode;
+        });
+      }
+
+      SearchHistory.add(query).then((_) => loadRecentSearches());
+      await navigateTo(savedMatch);
+      return;
+    }
+
     messenger.hideCurrentSnackBar();
     messenger.showSnackBar(
       const SnackBar(
@@ -724,6 +1038,11 @@ class _HomeScreenState extends State<HomeScreen> {
 
     final place = outcome.place;
     final category = outcome.category;
+
+    // Remember searches that worked.
+    if (place != null || category != null) {
+      SearchHistory.add(query).then((_) => loadRecentSearches());
+    }
 
     if (place != null) {
       await navigateTo(place);
@@ -927,24 +1246,54 @@ class _HomeScreenState extends State<HomeScreen> {
                           elevation: 4,
                           child: TextField(
                             controller: searchController,
+                            focusNode: searchFocus,
                             textInputAction: TextInputAction.search,
                             onSubmitted: handleSearch,
-                            decoration: const InputDecoration(
-                              hintText: 'Where to? e.g. nearest pharmacy',
-                              prefixIcon: Icon(Icons.search),
+                            decoration: InputDecoration(
+                              hint: AnimatedSwitcher(
+                                duration: const Duration(milliseconds: 400),
+                                child: Text(
+                                  hintExamples[hintIndex],
+                                  key: ValueKey(hintIndex),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                              prefixIcon: const Icon(Icons.search),
                               border: InputBorder.none,
                               contentPadding:
-                                  EdgeInsets.symmetric(vertical: 14),
+                                  const EdgeInsets.symmetric(vertical: 14),
                             ),
                           ),
                         ),
                       ),
                       const SizedBox(height: 10),
-                      CategoryBar(
-                        categories: categories,
-                        selected: activeCategory,
-                        onSelected: selectCategory,
-                      ),
+                      if (searchFocus.hasFocus &&
+                          searchController.text.isEmpty &&
+                          !pickingStart)
+                        SearchPanel(
+                          recent: recentSearches,
+                          examples: hintExamples,
+                          onPick: pickSearch,
+                          onRemove: (text) async {
+                            await SearchHistory.remove(text);
+                            loadRecentSearches();
+                          },
+                          onClear: () async {
+                            await SearchHistory.clear();
+                            loadRecentSearches();
+                          },
+                          saved: savedPlaces,
+                          onPickSaved: pickSaved,
+                          onLongPressSaved: confirmRemoveSaved,
+                          onEmptyKind: explainEmptyKind,
+                        )
+                      else
+                        CategoryBar(
+                          categories: categories,
+                          selected: activeCategory,
+                          onSelected: selectCategory,
+                        ),
                       if (pickingStart)
                         Padding(
                           padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
@@ -988,9 +1337,12 @@ class _HomeScreenState extends State<HomeScreen> {
                       fuelLiters: stats?.fuelLiters,
                       cost: stats?.cost,
                       modeStats: modeStats.isEmpty ? null : modeStats,
+                      canStart: stats != null && !isRouting && !tripLogged,
+                      onStart: startTrip,
                       onModeChanged: (mode) {
                         setState(() {
                           routeMode = mode;
+                          tripLogged = false;
                         });
                         applyRouteMode();
                       },

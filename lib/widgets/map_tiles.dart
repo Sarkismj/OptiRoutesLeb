@@ -1,13 +1,17 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart';
 
+/// Set to true to make the map sharper on high-density screens.
+/// It loads 4x more tiles, and the free OpenStreetMap server can refuse
+/// that (the map then shows white squares), so it is off by default.
+const bool sharperTiles = false;
+
 /// Map tiles from OpenStreetMap (free, no key needed).
-/// On high-density phone screens the map loads sharper tiles (RetinaMode),
-/// and in dark mode the colours are inverted.
+/// In dark mode the colours are inverted.
 Widget buildMapTiles(BuildContext context) {
   final tiles = TileLayer(
     urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
-    retinaMode: RetinaMode.isHighDensity(context),
+    retinaMode: sharperTiles && RetinaMode.isHighDensity(context),
     maxNativeZoom: 19,
     userAgentPackageName: 'com.example.opti_routes_leb',
   );

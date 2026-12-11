@@ -14,6 +14,8 @@ class TripPanel extends StatefulWidget {
     required this.onModeChanged,
     required this.onChangeStart,
     required this.onClose,
+    required this.onStart,
+    this.canStart = false,
     this.isLoading = false,
     this.distanceKm,
     this.durationMin,
@@ -28,6 +30,10 @@ class TripPanel extends StatefulWidget {
   final void Function(String mode) onModeChanged;
   final VoidCallback onChangeStart;
   final VoidCallback onClose;
+  final VoidCallback onStart;
+
+  /// Show the Start button (a route is ready and was not started yet).
+  final bool canStart;
   final bool isLoading;
   final double? distanceKm;
   final double? durationMin;
@@ -223,6 +229,15 @@ class _TripPanelState extends State<TripPanel> {
                       ],
                     ),
                   ),
+                  if (widget.canStart)
+                    FilledButton(
+                      onPressed: widget.onStart,
+                      style: FilledButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                        padding: const EdgeInsets.symmetric(horizontal: 14),
+                      ),
+                      child: const Text('Start'),
+                    ),
                   Icon(expanded ? Icons.expand_more : Icons.expand_less),
                   IconButton(
                     onPressed: widget.onClose,
