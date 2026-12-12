@@ -13,6 +13,7 @@ import '../services/routing_service.dart';
 import '../services/saved_places_service.dart';
 import '../services/search_history.dart';
 import '../services/trip_log_service.dart';
+import '../services/voice_service.dart';
 import '../services/search_service.dart';
 import '../widgets/add_place_dialog.dart';
 import '../widgets/category_bar.dart';
@@ -62,6 +63,11 @@ class _HomeScreenState extends State<HomeScreen> {
 
   // True once the user pressed Start for the route on screen.
   bool tripLogged = false;
+
+  // Voice search.
+  final VoiceService voice = VoiceService();
+  bool listening = false;
+  String voiceLanguage = 'system'; // 'system', 'en', 'ar' or 'fr'
 
   List<Map<String, dynamic>> locations = [];
   bool isLoading = true;
@@ -233,6 +239,7 @@ class _HomeScreenState extends State<HomeScreen> {
   @override
   void dispose() {
     hintTimer?.cancel();
+    voice.cancel();
     searchFocus.dispose();
     searchController.dispose();
     super.dispose();
@@ -398,6 +405,135 @@ class _HomeScreenState extends State<HomeScreen> {
         ),
       );
     }
+  }
+
+  Future<void> toggleVoice() async {
+    final messenger = ScaffoldMessenger.of(context);
+
+    if (listening) {
+      await voice.stop();
+
+      if (mounted) {
+        setState(() {
+          listening = false;
+        });
+      }
+      return;
+    }
+
+    voice.onStatus = (status) {
+      if (mounted && (status == 'done' || status == 'notListening')) {
+        setState(() {
+          listening = false;
+        });
+      }
+    };
+
+    voice.onError = (error) {
+      if (!mounted) return;
+
+      setState(() {
+        listening = false;
+      });
+
+      messenger.hideCurrentSnackBar();
+      messenger.showSnackBar(
+        SnackBar(content: Text("I couldn't hear you ($error). Try again.")),
+      );
+    };
+
+    final ready = await voice.init();
+
+    if (!mounted) return;
+
+    if (!ready) {
+      messenger.showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Voice search is not available. Allow the microphone, and check '
+            'that Google speech services are installed.',
+          ),
+        ),
+      );
+      return;
+    }
+
+    searchFocus.unfocus();
+    searchController.clear();
+
+    setState(() {
+      listening = true;
+    });
+
+    try {
+      await voice.listen(
+        language: voiceLanguage,
+        onText: (text, isFinal) {
+          if (!mounted || !listening) return;
+
+          // Show the words in the search box while the user talks.
+          searchController.text = text;
+
+          if (isFinal && text.trim().isNotEmpty) {
+            setState(() {
+              listening = false;
+            });
+            handleSearch(text);
+          }
+        },
+      );
+    } catch (error) {
+      debugPrint('VOICE error: $error');
+
+      if (mounted) {
+        setState(() {
+          listening = false;
+        });
+      }
+    }
+  }
+
+  Future<void> chooseVoiceLanguage() async {
+    const options = {
+      'system': 'Phone language',
+      'en': 'English',
+      'ar': 'العربية (Arabic)',
+      'fr': 'Français',
+    };
+
+    final chosen = await showModalBottomSheet<String>(
+      context: context,
+      builder: (sheetContext) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Padding(
+              padding: EdgeInsets.all(16),
+              child: Text(
+                'Voice search language',
+                style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+              ),
+            ),
+            for (final entry in options.entries)
+              ListTile(
+                leading: Icon(
+                  voiceLanguage == entry.key
+                      ? Icons.radio_button_checked
+                      : Icons.radio_button_off,
+                ),
+                title: Text(entry.value),
+                onTap: () => Navigator.pop(sheetContext, entry.key),
+              ),
+          ],
+        ),
+      ),
+    );
+
+    if (chosen == null || !mounted) return;
+
+    setState(() {
+      voiceLanguage = chosen;
+    });
   }
 
   void pickSearch(String text) {
@@ -814,6 +950,7 @@ class _HomeScreenState extends State<HomeScreen> {
                           ),
                         ),
                       ),
+                      if (place['category'] != 'Saved place')
                       IconButton(
                         tooltip:
                             isFavorite ? 'Remove bookmark' : 'Bookmark this place',
@@ -1162,6 +1299,38 @@ class _HomeScreenState extends State<HomeScreen> {
                         ],
                       ),
 
+                    // The user's own saved places (Home, Work, family, stars)
+                    if (savedPlaces.isNotEmpty)
+                      MarkerLayer(
+                        // Keep them upright when the map is rotated.
+                        rotate: true,
+                        markers: savedPlaces.map((saved) {
+                          return Marker(
+                            point: LatLng(saved.latitude, saved.longitude),
+                            width: 36,
+                            height: 36,
+                            child: GestureDetector(
+                              onTap: () => showPlaceSheet(saved.toPlaceMap()),
+                              child: Container(
+                                decoration: BoxDecoration(
+                                  color: Colors.deepPurple,
+                                  shape: BoxShape.circle,
+                                  border: Border.all(
+                                    color: Colors.white,
+                                    width: 2,
+                                  ),
+                                ),
+                                child: Icon(
+                                  SearchPanel.iconFor(saved.kind),
+                                  color: Colors.white,
+                                  size: 20,
+                                ),
+                              ),
+                            ),
+                          );
+                        }).toList(),
+                      ),
+
                     // Places of the chosen category + trip destination (red pins)
                     MarkerLayer(
                       // Keep pins upright when the map is rotated.
@@ -1253,13 +1422,26 @@ class _HomeScreenState extends State<HomeScreen> {
                               hint: AnimatedSwitcher(
                                 duration: const Duration(milliseconds: 400),
                                 child: Text(
-                                  hintExamples[hintIndex],
-                                  key: ValueKey(hintIndex),
+                                  listening
+                                      ? 'Listening...'
+                                      : hintExamples[hintIndex],
+                                  key: ValueKey(listening ? -1 : hintIndex),
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
                                 ),
                               ),
                               prefixIcon: const Icon(Icons.search),
+                              suffixIcon: GestureDetector(
+                                onLongPress: chooseVoiceLanguage,
+                                child: IconButton(
+                                  tooltip: 'Voice search (hold to change language)',
+                                  onPressed: toggleVoice,
+                                  icon: Icon(
+                                    listening ? Icons.mic : Icons.mic_none,
+                                    color: listening ? Colors.red : null,
+                                  ),
+                                ),
+                              ),
                               border: InputBorder.none,
                               contentPadding:
                                   const EdgeInsets.symmetric(vertical: 14),
