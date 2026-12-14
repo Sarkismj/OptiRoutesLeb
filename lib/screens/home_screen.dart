@@ -6,6 +6,7 @@ import 'package:geolocator/geolocator.dart';
 import 'package:latlong2/latlong.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
+import '../services/incident_service.dart';
 import '../services/location_service.dart';
 import '../services/query_parser.dart';
 import '../services/route_scoring.dart';
@@ -22,6 +23,7 @@ import '../widgets/save_place_dialog.dart';
 import '../widgets/search_panel.dart';
 import '../widgets/start_chooser.dart';
 import '../widgets/theme_toggle_button.dart';
+import '../widgets/incident_sheets.dart';
 import '../widgets/trip_panel.dart';
 import 'vehicle_screen.dart';
 
@@ -67,6 +69,7 @@ class _HomeScreenState extends State<HomeScreen> {
   // Voice search.
   final VoiceService voice = VoiceService();
   bool listening = false;
+  Timer? voiceTimer; // submits the search 1 s after the user stops talking
   String voiceLanguage = 'system'; // 'system', 'en', 'ar' or 'fr'
 
   List<Map<String, dynamic>> locations = [];
@@ -98,6 +101,12 @@ class _HomeScreenState extends State<HomeScreen> {
   List<Map<String, dynamic>> availableRoutes = [];
   RouteStats? routeStats;
   String routeMode = 'Balanced';
+
+  // Live road reports (accidents, roadblocks, traffic...).
+  List<RoadIncident> incidents = [];
+  List<RoadIncident> routeIncidents = [];
+  double routeDelayMin = 0;
+  Timer? incidentTimer;
 
   // Vehicle.
   double? fuelConsumption;
@@ -218,6 +227,12 @@ class _HomeScreenState extends State<HomeScreen> {
     loadVehicle();
     loadRecentSearches();
     loadSavedPlaces();
+    loadIncidents();
+
+    // Refresh the road reports every 2 minutes.
+    incidentTimer = Timer.periodic(const Duration(minutes: 2), (_) {
+      loadIncidents();
+    });
 
     searchFocus.addListener(() {
       if (mounted) setState(() {});
@@ -239,10 +254,41 @@ class _HomeScreenState extends State<HomeScreen> {
   @override
   void dispose() {
     hintTimer?.cancel();
+    incidentTimer?.cancel();
+    voiceTimer?.cancel();
     voice.cancel();
     searchFocus.dispose();
     searchController.dispose();
     super.dispose();
+  }
+
+  Future<void> loadIncidents() async {
+    try {
+      final items = await IncidentService.loadActive();
+
+      if (!mounted) return;
+
+      setState(() {
+        incidents = items;
+      });
+
+      // Re-score the route on screen with the fresh reports.
+      if (availableRoutes.isNotEmpty) {
+        IncidentService.applyToRoutes(availableRoutes, incidents);
+        applyRouteMode();
+      }
+    } catch (error) {
+      debugPrint('INCIDENTS error: $error');
+    }
+  }
+
+  String? get incidentWarning {
+    if (routeIncidents.isEmpty) return null;
+
+    final count = routeIncidents.length;
+
+    return '⚠ $count road report${count == 1 ? '' : 's'} on this route '
+        '(+${routeDelayMin.round()} min)';
   }
 
   Future<void> loadRecentSearches() async {
@@ -411,6 +457,7 @@ class _HomeScreenState extends State<HomeScreen> {
     final messenger = ScaffoldMessenger.of(context);
 
     if (listening) {
+      voiceTimer?.cancel();
       await voice.stop();
 
       if (mounted) {
@@ -474,12 +521,21 @@ class _HomeScreenState extends State<HomeScreen> {
           // Show the words in the search box while the user talks.
           searchController.text = text;
 
-          if (isFinal && text.trim().isNotEmpty) {
-            setState(() {
-              listening = false;
-            });
-            handleSearch(text);
+          voiceTimer?.cancel();
+
+          if (text.trim().isEmpty) return;
+
+          if (isFinal) {
+            submitVoice(text);
+            return;
           }
+
+          // Every new word restarts the timer. When no new words arrive for
+          // 1 second, the user has finished talking: run the search.
+          voiceTimer = Timer(
+            const Duration(seconds: 1),
+            () => submitVoice(text),
+          );
         },
       );
     } catch (error) {
@@ -491,6 +547,19 @@ class _HomeScreenState extends State<HomeScreen> {
         });
       }
     }
+  }
+
+  void submitVoice(String text) {
+    if (!listening) return; // already submitted
+
+    voiceTimer?.cancel();
+    voice.stop();
+
+    setState(() {
+      listening = false;
+    });
+
+    handleSearch(text);
   }
 
   Future<void> chooseVoiceLanguage() async {
@@ -673,6 +742,9 @@ class _HomeScreenState extends State<HomeScreen> {
     setState(() {
       routePoints = List<LatLng>.from(bestRoute['points']);
       routeStats = scoring.statsFor(bestRoute);
+      routeIncidents =
+          List<RoadIncident>.from(bestRoute['incidents'] ?? <RoadIncident>[]);
+      routeDelayMin = ((bestRoute['delaySeconds'] as num?) ?? 0) / 60;
     });
   }
 
@@ -711,6 +783,17 @@ class _HomeScreenState extends State<HomeScreen> {
         start: startPoint,
         destination: pointOf(place),
       );
+
+      if (!mounted) return;
+
+      // Take the newest road reports into account before scoring.
+      try {
+        incidents = await IncidentService.loadActive();
+      } catch (error) {
+        debugPrint('INCIDENTS (route) error: $error');
+      }
+
+      IncidentService.applyToRoutes(routes, incidents);
 
       if (!mounted) return;
 
@@ -1376,6 +1459,41 @@ class _HomeScreenState extends State<HomeScreen> {
                         ],
                       ),
 
+                    // Road reports from other drivers
+                    if (incidents.isNotEmpty)
+                      MarkerLayer(
+                        rotate: true,
+                        markers: incidents.map((incident) {
+                          return Marker(
+                            point: incident.point,
+                            width: 36,
+                            height: 36,
+                            child: GestureDetector(
+                              onTap: () async {
+                                final changed =
+                                    await showIncidentSheet(context, incident);
+                                if (changed) loadIncidents();
+                              },
+                              child: Container(
+                                decoration: BoxDecoration(
+                                  color: incident.info.color,
+                                  shape: BoxShape.circle,
+                                  border: Border.all(
+                                    color: Colors.white,
+                                    width: 2,
+                                  ),
+                                ),
+                                child: Icon(
+                                  incident.info.icon,
+                                  color: Colors.white,
+                                  size: 20,
+                                ),
+                              ),
+                            ),
+                          );
+                        }).toList(),
+                      ),
+
                     // Trip start (green)
                     MarkerLayer(
                       // Keep pins upright when the map is rotated.
@@ -1518,6 +1636,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       durationMin: stats?.durationMin,
                       fuelLiters: stats?.fuelLiters,
                       cost: stats?.cost,
+                      warning: incidentWarning,
                       modeStats: modeStats.isEmpty ? null : modeStats,
                       canStart: stats != null && !isRouting && !tripLogged,
                       onStart: startTrip,
@@ -1550,6 +1669,22 @@ class _HomeScreenState extends State<HomeScreen> {
                         ),
                         const SizedBox(height: 12),
                       ],
+                      FloatingActionButton.small(
+                        heroTag: 'report',
+                        tooltip: 'Report a road problem',
+                        backgroundColor: Colors.red.shade400,
+                        foregroundColor: Colors.white,
+                        onPressed: () async {
+                          final sent = await showReportSheet(
+                            context,
+                            myPoint: gpsPoint,
+                            pinPoint: pin == null ? null : pointOf(pin),
+                          );
+                          if (sent) loadIncidents();
+                        },
+                        child: const Icon(Icons.add_alert),
+                      ),
+                      const SizedBox(height: 12),
                       FloatingActionButton(
                         heroTag: 'locate',
                         tooltip: 'Show my start point',

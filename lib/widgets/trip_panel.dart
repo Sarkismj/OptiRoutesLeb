@@ -22,6 +22,7 @@ class TripPanel extends StatefulWidget {
     this.fuelLiters,
     this.cost,
     this.modeStats,
+    this.warning,
   });
 
   final String destinationName;
@@ -42,6 +43,9 @@ class TripPanel extends StatefulWidget {
 
   /// Stats of the best route for each mode, to compare them side by side.
   final Map<String, RouteStats>? modeStats;
+
+  /// Road reports on the chosen route, e.g. "2 road reports (+14 min)".
+  final String? warning;
 
   @override
   State<TripPanel> createState() => _TripPanelState();
@@ -225,6 +229,15 @@ class _TripPanelState extends State<TripPanel> {
                           Text(
                             summary,
                             style: const TextStyle(fontSize: 13),
+                          ),
+                        if (widget.warning != null)
+                          Text(
+                            widget.warning!,
+                            style: const TextStyle(
+                              fontSize: 12,
+                              color: Colors.deepOrange,
+                              fontWeight: FontWeight.w600,
+                            ),
                           ),
                       ],
                     ),
