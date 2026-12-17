@@ -35,32 +35,49 @@ class VoiceService {
     return _ready;
   }
 
-  /// [language] is 'system', 'en', 'ar' or 'fr'.
-  String? _localeFor(String language) {
+  /// The locale the phone will really use for [language] ('system', 'en',
+  /// 'ar' or 'fr'). Null means "the phone's default language".
+  String? localeFor(String language) {
     if (language == 'system') {
       return null;
     }
 
-    // Prefer a Lebanese / US variant, otherwise any variant of the language.
     final preferred = {
-      'en': ['en_us', 'en-us'],
-      'ar': ['ar_lb', 'ar-lb'],
-      'fr': ['fr_fr', 'fr-fr'],
+      'en': ['en_us', 'en_gb'],
+      'ar': ['ar_lb', 'ar_sa', 'ar_ae', 'ar_eg', 'ar_jo', 'ar_sy'],
+      'fr': ['fr_fr', 'fr_lb', 'fr_ca'],
     }[language]!;
 
-    for (final locale in _locales) {
-      if (preferred.contains(locale.localeId.toLowerCase())) {
-        return locale.localeId;
+    String clean(String id) => id.toLowerCase().replaceAll('-', '_');
+
+    for (final wanted in preferred) {
+      for (final locale in _locales) {
+        if (clean(locale.localeId) == wanted) {
+          return locale.localeId;
+        }
       }
     }
 
     for (final locale in _locales) {
-      if (locale.localeId.toLowerCase().startsWith(language)) {
+      if (clean(locale.localeId).startsWith('${language}_') ||
+          clean(locale.localeId) == language) {
         return locale.localeId;
       }
     }
 
-    return null;
+    // The phone did not list this language. Ask for it anyway: Google speech
+    // often still accepts it, and it is better than silently using English.
+    return {'en': 'en_US', 'ar': 'ar_SA', 'fr': 'fr_FR'}[language];
+  }
+
+  /// True if the phone itself lists a locale for [language].
+  bool isInstalled(String language) {
+    if (language == 'system') return true;
+
+    return _locales.any((l) {
+      final id = l.localeId.toLowerCase().replaceAll('-', '_');
+      return id.startsWith('${language}_') || id == language;
+    });
   }
 
   /// Starts listening. [onText] gets the words heard so far, and
@@ -71,7 +88,7 @@ class VoiceService {
   }) async {
     await _speech.listen(
       onResult: (result) => onText(result.recognizedWords, result.finalResult),
-      localeId: _localeFor(language),
+      localeId: localeFor(language),
       listenFor: const Duration(seconds: 20),
       pauseFor: const Duration(seconds: 3),
     );

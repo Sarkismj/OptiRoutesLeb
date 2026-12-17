@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:latlong2/latlong.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../services/incident_service.dart';
@@ -228,6 +229,7 @@ class _HomeScreenState extends State<HomeScreen> {
     loadRecentSearches();
     loadSavedPlaces();
     loadIncidents();
+    loadVoiceLanguage();
 
     // Refresh the road reports every 2 minutes.
     incidentTimer = Timer.periodic(const Duration(minutes: 2), (_) {
@@ -562,6 +564,32 @@ class _HomeScreenState extends State<HomeScreen> {
     handleSearch(text);
   }
 
+  Future<void> loadVoiceLanguage() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final saved = prefs.getString('voice_language');
+
+      if (saved != null && mounted) {
+        setState(() {
+          voiceLanguage = saved;
+        });
+      }
+    } catch (_) {}
+  }
+
+  String get voiceLanguageLabel {
+    switch (voiceLanguage) {
+      case 'en':
+        return 'EN';
+      case 'ar':
+        return 'AR';
+      case 'fr':
+        return 'FR';
+      default:
+        return 'AUTO';
+    }
+  }
+
   Future<void> chooseVoiceLanguage() async {
     const options = {
       'system': 'Phone language',
@@ -603,6 +631,26 @@ class _HomeScreenState extends State<HomeScreen> {
     setState(() {
       voiceLanguage = chosen;
     });
+
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString('voice_language', chosen);
+    } catch (_) {}
+
+    // Tell the user what the phone will really listen for.
+    await voice.init();
+
+    if (!mounted) return;
+
+    final locale = voice.localeFor(chosen);
+    final text = chosen == 'system'
+        ? 'Voice language: your phone language.'
+        : voice.isInstalled(chosen)
+            ? 'Voice language set ($locale).'
+            : 'This phone does not list that language ($locale). In the '
+                'Google app: Settings > Voice > Languages, add it, then try again.';
+
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
   }
 
   void pickSearch(String text) {
@@ -1233,7 +1281,14 @@ class _HomeScreenState extends State<HomeScreen> {
     );
 
     // 1) Ask the AI what the user means (null if it is unavailable).
-    final intent = await SearchService.ask(query, categories);
+    final intent = await SearchService.ask(
+      query,
+      categories,
+      places: locations
+          .map((l) => (l['name'] ?? '').toString())
+          .where((n) => n.trim().isNotEmpty)
+          .toList(),
+    );
 
     // 2) Decide: a place to go to, or a category to show.
     final outcome = SearchService.resolve(
@@ -1285,11 +1340,34 @@ class _HomeScreenState extends State<HomeScreen> {
       return;
     }
 
+    // Not in our table: try OpenStreetMap (towns, villages, streets...).
+    final lookup = (intent?.place ?? query).trim();
+    final online = await SearchService.geocode(lookup);
+
+    if (!mounted) return;
+
+    if (online != null) {
+      messenger.hideCurrentSnackBar();
+      SearchHistory.add(query).then((_) => loadRecentSearches());
+      await navigateTo(online);
+
+      if (!mounted) return;
+
+      messenger.showSnackBar(
+        SnackBar(content: Text('Found on the map: ${online['name']}.')),
+      );
+      return;
+    }
+
+    final why = SearchService.lastError;
+
     messenger.showSnackBar(
-      const SnackBar(
+      SnackBar(
+        duration: const Duration(seconds: 8),
         content: Text(
           "I couldn't understand that. Try a place name (Tripoli Citadel) "
-          'or a kind of place (nearest pharmacy, cheapest way to a hospital).',
+          'or a kind of place (nearest pharmacy, cheapest way to a hospital).'
+          '\n\n${why != null ? 'AI problem: $why' : 'AI said: ${SearchService.lastAnswer ?? 'nothing'}'}',
         ),
       ),
     );
@@ -1549,16 +1627,54 @@ class _HomeScreenState extends State<HomeScreen> {
                                 ),
                               ),
                               prefixIcon: const Icon(Icons.search),
-                              suffixIcon: GestureDetector(
-                                onLongPress: chooseVoiceLanguage,
-                                child: IconButton(
-                                  tooltip: 'Voice search (hold to change language)',
-                                  onPressed: toggleVoice,
-                                  icon: Icon(
-                                    listening ? Icons.mic : Icons.mic_none,
-                                    color: listening ? Colors.red : null,
+                              suffixIcon: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  // Tap to choose the voice language.
+                                  InkWell(
+                                    borderRadius: BorderRadius.circular(12),
+                                    onTap: chooseVoiceLanguage,
+                                    child: Container(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 8,
+                                        vertical: 4,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        borderRadius:
+                                            BorderRadius.circular(12),
+                                        border: Border.all(
+                                          color: Theme.of(context)
+                                              .colorScheme
+                                              .primary,
+                                        ),
+                                      ),
+                                      child: Text(
+                                        voiceLanguageLabel,
+                                        style: TextStyle(
+                                          fontSize: 12,
+                                          fontWeight: FontWeight.bold,
+                                          color: Theme.of(context)
+                                              .colorScheme
+                                              .primary,
+                                        ),
+                                      ),
+                                    ),
                                   ),
-                                ),
+                                  InkResponse(
+                                    onTap: toggleVoice,
+                                    onLongPress: chooseVoiceLanguage,
+                                    radius: 26,
+                                    child: Padding(
+                                      padding: const EdgeInsets.all(12),
+                                      child: Icon(
+                                        listening
+                                            ? Icons.mic
+                                            : Icons.mic_none,
+                                        color: listening ? Colors.red : null,
+                                      ),
+                                    ),
+                                  ),
+                                ],
                               ),
                               border: InputBorder.none,
                               contentPadding:
