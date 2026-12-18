@@ -434,7 +434,7 @@ class SearchService {
         'countrycodes': 'lb',
         'accept-language': 'en',
         // Prefer Northern Lebanon.
-        'viewbox': '35.5,34.7,36.6,34.1',
+        'viewbox': '35.5,34.75,36.65,34.12',
       });
 
       final response = await http.get(

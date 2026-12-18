@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:geolocator/geolocator.dart';
@@ -124,8 +125,8 @@ class _HomeScreenState extends State<HomeScreen> {
     onLongPress: handleMapLongPress,
     cameraConstraint: CameraConstraint.contain(
       bounds: LatLngBounds(
-        const LatLng(34.15, 35.55), // Southwest
-        const LatLng(34.55, 36.15), // Northeast
+        const LatLng(34.12, 35.50), // Southwest: south of Batroun district
+        const LatLng(34.75, 36.65), // Northeast: Akkar, up to the Syrian border
       ),
     ),
   );
@@ -1366,8 +1367,10 @@ class _HomeScreenState extends State<HomeScreen> {
         duration: const Duration(seconds: 8),
         content: Text(
           "I couldn't understand that. Try a place name (Tripoli Citadel) "
-          'or a kind of place (nearest pharmacy, cheapest way to a hospital).'
-          '\n\n${why != null ? 'AI problem: $why' : 'AI said: ${SearchService.lastAnswer ?? 'nothing'}'}',
+          'or a kind of place (nearest pharmacy, cheapest way to a hospital).' +
+              (kDebugMode
+                  ? '\n\n${why != null ? 'AI problem: $why' : 'AI said: ${SearchService.lastAnswer ?? 'nothing'}'}'
+                  : ''),
         ),
       ),
     );
